@@ -22,6 +22,8 @@ async function postJSON(url, body) {
   return data
 }
 
+const isBroadSystemDir = (disp) => ['~/Downloads', '~/Desktop', '~/Documents'].includes(String(disp || '').replace(/\/+$/, ''))
+
 export default function AddFolderModal({
   folders = [],
   items = [],
@@ -422,6 +424,11 @@ export default function AddFolderModal({
                 <span className="preview-code">ERR</span>
               </div>
             )
+          ) : null}
+          {preview?.ok && isBroadSystemDir(preview.displayPath) ? (
+            <p className="dlg-muted" style={{ marginTop: 6 }}>
+              提示：挂载「下载 / 桌面 / 文稿」根目录会在日常保存文件时触发扫描，更推荐专门建一个播客子文件夹。
+            </p>
           ) : null}
         </form>
 

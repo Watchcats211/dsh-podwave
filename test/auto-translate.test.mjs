@@ -36,7 +36,7 @@ function fakeDshContext(replyFn) {
   }
 }
 
-test('translateWithDsh batches 25 items into 2 calls and invokes onBatch per batch', async () => {
+test('translateWithDsh batches 45 items into 2 calls and invokes onBatch per batch', async () => {
   const calls = []
   setDshContext(fakeDshContext((prompt) => {
     const lines = prompt.split('\n').filter((line) => /^\d+\.\s/.test(line))
@@ -44,16 +44,16 @@ test('translateWithDsh batches 25 items into 2 calls and invokes onBatch per bat
     return lines.map((_, idx) => `${idx + 1}. 译${idx + 1}`).join('\n')
   }))
 
-  const items = Array.from({ length: 25 }, (_, i) => ({ id: i + 1, text: `Sentence ${i + 1}` }))
+  const items = Array.from({ length: 45 }, (_, i) => ({ id: i + 1, text: `Sentence ${i + 1}` }))
   const batchSizes = []
   const result = await translateWithDsh(items, 'zh', {
     onBatch: async (batchMap) => { batchSizes.push(batchMap.size) },
   })
-  assert.deepEqual(calls, [20, 5], '25 行应拆成 20 + 5 两批')
-  assert.deepEqual(batchSizes, [20, 5], '每批都应触发 onBatch 增量保存')
-  assert.equal(result.size, 25)
+  assert.deepEqual([...calls].sort((a, b) => b - a), [40, 5], '45 行应拆成 40 + 5 两批')
+  assert.deepEqual([...batchSizes].sort((a, b) => b - a), [40, 5], '每批都应触发 onBatch 增量保存')
+  assert.equal(result.size, 45)
   assert.equal(result.get(1), '译1')
-  assert.equal(result.get(25), '译5')
+  assert.equal(result.get(45), '译5')
 })
 
 test('translateWithDsh splits batch recursively when model merges lines', async () => {

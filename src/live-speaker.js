@@ -136,23 +136,48 @@ class SpeakerServer {
   }
 }
 
-// 多个转写任务共用一个常驻进程（同一个 profile 只有一个用户）。
+// 多个转写任务共用一个常驻进程（同一个 profile 只有一个用户），闲置 120 秒自动释放内存。
 let sharedServer = null
+let speakerIdleMs = 120_000
+let speakerIdleTimer = null
+
+export function setSpeakerIdleMs(ms) {
+  speakerIdleMs = Math.max(50, Number(ms) || 120_000)
+}
+
+function touchSpeakerIdle() {
+  if (speakerIdleTimer) clearTimeout(speakerIdleTimer)
+  speakerIdleTimer = setTimeout(() => {
+    speakerIdleTimer = null
+    if (sharedServer && sharedServer.pending.size === 0) closeLiveSpeakers()
+    else if (sharedServer) touchSpeakerIdle()
+  }, speakerIdleMs)
+  speakerIdleTimer.unref?.()
+}
 
 async function ensureServer() {
   const info = liveSpeakerInfo()
   if (!info.available) return null
   if (!sharedServer || sharedServer.closed) sharedServer = await SpeakerServer.start(info)
+  touchSpeakerIdle()
   return sharedServer
 }
 
 async function sharedEmbed(audio, start, end) {
   const server = await ensureServer()
   if (!server) return null
-  return server.request(audio, start, end)
+  try {
+    return await server.request(audio, start, end)
+  } finally {
+    if (sharedServer && !sharedServer.closed) touchSpeakerIdle()
+  }
 }
 
 export function closeLiveSpeakers() {
+  if (speakerIdleTimer) {
+    clearTimeout(speakerIdleTimer)
+    speakerIdleTimer = null
+  }
   if (sharedServer) {
     sharedServer.close()
     sharedServer = null

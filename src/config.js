@@ -74,6 +74,8 @@ export const CONFIG_DEFAULTS = {
   translate: {
     provider: 'dsh',
     providerPinned: false,
+    // 空字符串表示「跟随 DSH 当前默认模型」；填 `<provider>::<model>` 则固定使用指定的 DSH 模型。
+    dshRoute: '',
     target: 'zh',
     // 外语单集转写完成后自动翻译（中文内容自动跳过，无需用户再点一次翻译）。
     autoAfterTranscribe: true,
@@ -83,11 +85,12 @@ export const CONFIG_DEFAULTS = {
   get models() {
     return { dir: '', ...cachedDefaultModels() }
   },
-  // 转写默认走云端 API：装好插件、填一个 DeepSeek key 就能用，不用先下载 2.4G 模型。
+  // 转写默认走云端 API：装好插件、直接复用 DSH 已接账号/凭证就能用，不用先下载 2.4G 模型。
   // 想省钱可以在设置里切成本地模型（provider: 'local'，需要先一键安装运行时和模型）。
-  // 密钥与地址统一在 api 段，转写这里只管「用哪个引擎」。
   transcribe: {
     provider: 'api',
+    // auto = 自动复用 DSH 已登录账号/凭证/内置语音；也可指定具体通道 id。
+    asrChannel: 'auto',
     hotwords: [],
     chunkMinutes: 1,
     diarize: true,

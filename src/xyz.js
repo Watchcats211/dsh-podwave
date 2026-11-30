@@ -2,7 +2,7 @@
 // 私有接口逆向自公开客户端，仅用于用户本人账号的收听与本地转写；接口可能随时变化。
 import fs from 'node:fs'
 import { createWriteStream } from 'node:fs'
-import { mkdir, rename, rm } from 'node:fs/promises'
+import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import * as childProcess from 'node:child_process'
@@ -734,4 +734,50 @@ export async function ensureEpisodeAudio(eid, { onProgress } = {}) {
   if (hasXyzAudio(eid)) return dest
   const url = await resolveAudioUrl(eid)
   return downloadUrlToFile(url, dest, onProgress)
+}
+
+const CACHE_AUDIO_RE = /\.(m4a|mp3|aac|mp4|opus|ogg|wav|part)$/i
+
+export async function xyzCacheStats() {
+  let files = 0
+  let bytes = 0
+  try {
+    const entries = await readdir(XYZ_MEDIA_DIR, { withFileTypes: true })
+    for (const entry of entries) {
+      if (!entry.isFile()) continue
+      try {
+        const info = await stat(path.join(XYZ_MEDIA_DIR, entry.name))
+        files += 1
+        bytes += info.size || 0
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch {
+    return { dir: XYZ_MEDIA_DIR, files: 0, bytes: 0 }
+  }
+  return { dir: XYZ_MEDIA_DIR, files, bytes }
+}
+
+export async function clearXyzCache() {
+  let removedFiles = 0
+  let freedBytes = 0
+  try {
+    const entries = await readdir(XYZ_MEDIA_DIR, { withFileTypes: true })
+    for (const entry of entries) {
+      if (!entry.isFile() || !CACHE_AUDIO_RE.test(entry.name)) continue
+      const target = path.join(XYZ_MEDIA_DIR, entry.name)
+      try {
+        const info = await stat(target)
+        await rm(target, { force: true })
+        removedFiles += 1
+        freedBytes += info.size || 0
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch {
+    return { removedFiles: 0, freedBytes: 0 }
+  }
+  return { removedFiles, freedBytes }
 }

@@ -106,3 +106,10 @@ test('没装本地运行时的时候 createLiveSpeakers 返回 null，实时退�
   const speakers = await live.createLiveSpeakers()
   assert.equal(speakers, null)
 })
+
+test('setSpeakerIdleMs 与 closeLiveSpeakers 可安全配置并幂等清理', () => {
+  assert.equal(typeof live.setSpeakerIdleMs, 'function')
+  live.setSpeakerIdleMs(80)
+  live.closeLiveSpeakers()
+  live.setSpeakerIdleMs(120_000)
+})

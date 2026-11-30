@@ -71,7 +71,7 @@ const PRESETS = [
     id: 'cloud',
     title: '省心云端',
     tag: '推荐',
-    desc: '免下载大模型，填一次 API Key 即用；翻译跟随 DSH 当前模型。',
+    desc: '免下载大模型，直接复用 DSH 已接账号与模型，开箱即用。',
   },
   {
     id: 'offline',
@@ -92,7 +92,11 @@ export default function SettingsPage() {
 
   // 核心配置状态
   const [asrProviderUi, setAsrProviderUi] = useState('api')
+  const [asrChannel, setAsrChannel] = useState('auto')
   const [provider, setProvider] = useState('dsh')
+  const [dshRoute, setDshRoute] = useState('')
+  const [dshCatalog, setDshCatalog] = useState({ defaultSelection: null, providers: [] })
+  const [dshRefreshing, setDshRefreshing] = useState(false)
   const [trTarget, setTrTarget] = useState('zh')
   const [autoAfterTranscribe, setAutoAfterTranscribe] = useState(true)
   const [autoShowTranslation, setAutoShowTranslation] = useState(true)
@@ -143,6 +147,8 @@ export default function SettingsPage() {
   const [historyDir, setHistoryDir] = useState('')
   const [historyBytes, setHistoryBytes] = useState(0)
   const [liveHistoryCount, setLiveHistoryCount] = useState(0)
+  const [xyzCache, setXyzCache] = useState({ files: 0, bytes: 0 })
+  const [xyzClearing, setXyzClearing] = useState(false)
 
   // 环境安装与版本
   const [setup, setSetup] = useState(null)
@@ -179,7 +185,7 @@ export default function SettingsPage() {
 
   const load = useCallback(async () => {
     try {
-      const [historyData, liveHistData, modelsData, trData, uiData, txData, importData, setupData, updateData, liveData] = await Promise.all([
+      const [historyData, liveHistData, modelsData, trData, uiData, txData, importData, setupData, updateData, liveData, xyzCacheData, dshModelsData] = await Promise.all([
         getJSON(`${API}/history`),
         getJSON(`${API}/live/history`).catch(() => ({ items: [] })),
         getJSON(`${API}/models`),
@@ -190,7 +196,14 @@ export default function SettingsPage() {
         getJSON(`${API}/setup`),
         getJSON(`${API}/update`),
         getJSON(`${API}/live`),
+        getJSON(`${API}/xyz/cache`).catch(() => ({ files: 0, bytes: 0 })),
+        getJSON(`${API}/dsh/models`).catch(() => ({ defaultSelection: null, providers: [] })),
       ])
+      setDshCatalog({
+        defaultSelection: dshModelsData?.defaultSelection || null,
+        providers: Array.isArray(dshModelsData?.providers) ? dshModelsData.providers : [],
+      })
+      setXyzCache({ files: Number(xyzCacheData?.files) || 0, bytes: Number(xyzCacheData?.bytes) || 0 })
       setSetup(setupData)
       setUpdateInfo(updateData)
       if (setupData?.job?.status === 'running') setSetupBusy(true)
@@ -203,6 +216,7 @@ export default function SettingsPage() {
       setChunkMinutes(txData.chunkMinutes || 15)
       setDiarize(txData.diarize !== false)
       setAsrProviderUi(txData.provider || 'api')
+      setAsrChannel(txData.asrChannel || 'auto')
       setRealtime(txData.realtime !== false)
 
       setLiveDeviceId(liveData?.deviceId || '')
@@ -232,6 +246,7 @@ export default function SettingsPage() {
 
       setTrConfig(trData)
       setProvider(trData.provider || 'dsh')
+      setDshRoute(trData.dshRoute || '')
       setTrTarget(trData.target === 'en' ? 'en' : 'zh')
       setAutoAfterTranscribe(trData.autoAfterTranscribe !== false)
       setApiBase(trData.apiBase || 'https://api.deepseek.com')
@@ -330,6 +345,7 @@ export default function SettingsPage() {
     try {
       const data = await sendJSON(`${API}/transcribe/settings`, 'PUT', patch)
       if (data.provider) setAsrProviderUi(data.provider)
+      if (data.asrChannel) setAsrChannel(data.asrChannel)
       if (typeof data.realtime === 'boolean') setRealtime(data.realtime)
       if (typeof data.diarize === 'boolean') setDiarize(data.diarize)
       if (Number.isFinite(Number(data.chunkMinutes))) setChunkMinutes(Number(data.chunkMinutes))
@@ -347,6 +363,7 @@ export default function SettingsPage() {
       const data = await sendJSON(`${API}/translate/settings`, 'PUT', patch)
       setTrConfig(data)
       setProvider(data.provider || 'dsh')
+      if (typeof data.dshRoute === 'string') setDshRoute(data.dshRoute)
       setTrTarget(data.target === 'en' ? 'en' : 'zh')
       setAutoAfterTranscribe(data.autoAfterTranscribe !== false)
       if (data.apiBase) setApiBase(data.apiBase)
@@ -513,6 +530,29 @@ export default function SettingsPage() {
     }
   }
 
+  const refreshDshModels = async () => {
+    setDshRefreshing(true)
+    try {
+      const [dshData, txData, trData] = await Promise.all([
+        getJSON(`${API}/dsh/models?force=1`),
+        getJSON(`${API}/transcribe/settings`).catch(() => null),
+        getJSON(`${API}/translate/settings`).catch(() => null),
+      ])
+      setDshCatalog({
+        defaultSelection: dshData?.defaultSelection || null,
+        providers: Array.isArray(dshData?.providers) ? dshData.providers : [],
+      })
+      if (txData?.runtime) setTranscribeInfo(txData.runtime)
+      if (txData?.asrChannel) setAsrChannel(txData.asrChannel)
+      if (trData) setTrConfig(trData)
+      flash('已同步 DSH 模型列表')
+    } catch (err) {
+      setError(err.message || '同步 DSH 模型列表失败')
+    } finally {
+      setDshRefreshing(false)
+    }
+  }
+
   const refreshApiModels = async () => {
     setModelListBusy(true)
     setModelListNote('')
@@ -630,6 +670,11 @@ export default function SettingsPage() {
   const needsLocalInstall =
     (asrProviderUi === 'local' && !localAsrReady) || (provider === 'local' && !localTranslateReady)
   const hasKey = Boolean(trConfig?.hasApiKey || transcribeInfo?.api?.hasKey)
+  const asrChannels = Array.isArray(transcribeInfo?.asrChannels) ? transcribeInfo.asrChannels : []
+  const activeAsrChannel = transcribeInfo?.activeAsrChannel || null
+  const asrReady = Boolean(transcribeInfo?.api?.hasKey || activeAsrChannel)
+  const dshDefaultLabel = trConfig?.dshDefaultLabel || (dshCatalog.defaultSelection ? `${dshCatalog.defaultSelection.provider} / ${dshCatalog.defaultSelection.model}` : '')
+  const dshRouteInCatalog = !dshRoute || dshCatalog.providers.some((group) => group.models?.some((m) => m.value === dshRoute))
   const staleHost = Boolean(CLIENT_VERSION && setup?.version && setup.version !== CLIENT_VERSION)
   const setupRunning = Boolean(setupBusy || setup?.job?.status === 'running')
 
@@ -749,12 +794,12 @@ export default function SettingsPage() {
             <span>
               转写：{asrProviderUi === 'local'
                 ? (localAsrReady ? `本地 ${transcribeInfo?.modelName || '模型'}（已就绪）` : '本地模型未就绪')
-                : (hasKey ? 'DeepSeek 云端（已就绪）' : 'DeepSeek 云端（待填 Key）')}
+                : (asrReady ? `${activeAsrChannel?.label || 'DSH 云端识别'}（已就绪）` : '未检测到 DSH 语音通道')}
             </span>
             <span>·</span>
             <span>
               翻译：{provider === 'dsh'
-                ? (trConfig?.dshReady ? `DSH（${trConfig.dshLabel}）` : 'DSH 当前模型')
+                ? (trConfig?.dshReady ? `DSH（${trConfig.dshLabel}）` : 'DSH 模型（待选择）')
                 : provider === 'local'
                   ? (localTranslateReady ? `本地 ${trConfig?.localModel || '模型'}（已就绪）` : '本地翻译未就绪')
                   : `自定义 API（${apiModel}）`}
@@ -787,27 +832,101 @@ export default function SettingsPage() {
             </div>
           ) : null}
 
-          {/* DeepSeek API Key 始终常驻可见：云端转写与实时字幕都需要它 */}
+          {/* 直接选择 DSH 已接入的识别通道与翻译模型，免填任何 API Key */}
           <div className="settings-fields" style={{ marginTop: 14 }}>
-            <label className="field-row">
-              <span>DeepSeek Key</span>
-              <input
-                type="password"
-                value={apiKey}
-                onChange={(event) => setApiKey(event.target.value)}
-                onBlur={commitApiKey}
-                onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); commitApiKey() } }}
-                placeholder={hasKey ? `已保存 ${trConfig?.apiKeyMasked || 'sk-****'}（输入新 Key 回车覆盖）` : 'sk-...（云端转写与实时字幕共用）'}
-                spellCheck={false}
-              />
-              {apiKey.trim() ? (
-                <button type="button" className="settings-btn is-mini" disabled={saving === 'key'} onClick={commitApiKey}>
-                  {saving === 'key' ? '保存中…' : '保存'}
-                </button>
+            <div className="field-row">
+              <span>转写模型</span>
+              {asrProviderUi === 'local' ? (
+                <>
+                  <select
+                    value={asrModel}
+                    onChange={(event) => saveModelChoice({ asrModel: event.target.value })}
+                  >
+                    {asrChoices.map((model) => (
+                      <option key={model.name} value={model.name}>
+                        {model.name}{model.missing ? '（未就绪）' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="settings-status">{localAsrReady ? '本地就绪' : '需安装'}</span>
+                </>
               ) : (
-                <span className="settings-status">{hasKey ? '已配置' : '未填写'}</span>
+                <>
+                  <select
+                    value={asrChannel}
+                    onChange={(event) => {
+                      const next = event.target.value
+                      setAsrChannel(next)
+                      patchTranscribe({ asrChannel: next }, '转写通道已切换')
+                    }}
+                  >
+                    <option value="auto">
+                      自动复用 DSH 已接通道{activeAsrChannel ? `（${activeAsrChannel.label}）` : '（未检测到可用通道）'}
+                    </option>
+                    {asrChannels.map((ch) => (
+                      <option key={ch.id} value={ch.id}>{ch.label}</option>
+                    ))}
+                  </select>
+                  <span className="settings-status">{asrReady ? '已就绪' : '需在 DSH 登录或配 Key'}</span>
+                </>
               )}
-            </label>
+            </div>
+
+            <div className="field-row">
+              <span>翻译模型</span>
+              {provider === 'local' ? (
+                <>
+                  <select
+                    value={translateModel}
+                    onChange={(event) => saveModelChoice({ translateModel: event.target.value })}
+                  >
+                    {translateChoices.map((model) => (
+                      <option key={model.name} value={model.name}>
+                        {model.name}{model.missing ? '（未就绪）' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="settings-status">{localTranslateReady ? '本地就绪' : '需安装'}</span>
+                </>
+              ) : provider === 'api' ? (
+                <>
+                  <span className="settings-status" style={{ flex: 1 }}>自定义网关（{apiModel}）</span>
+                  <button type="button" className="settings-btn is-mini ghost" onClick={() => { if (!advancedOpen) toggleAdvanced() }}>
+                    在高级设置修改
+                  </button>
+                </>
+              ) : (
+                <>
+                  <select
+                    value={dshRoute}
+                    onChange={(event) => {
+                      const next = event.target.value
+                      setDshRoute(next)
+                      patchTranslate({ provider: 'dsh', dshRoute: next }, next ? '已固定 DSH 翻译模型' : '已设为跟随 DSH 默认模型')
+                    }}
+                  >
+                    <option value="">
+                      跟随 DSH 当前默认模型{dshDefaultLabel ? `（${dshDefaultLabel}）` : ''}
+                    </option>
+                    {!dshRouteInCatalog && dshRoute ? (
+                      <option value={dshRoute}>{dshRoute}（已保存）</option>
+                    ) : null}
+                    {dshCatalog.providers.map((group) => (
+                      <optgroup key={group.id} label={group.name}>
+                        {group.models.map((m) => (
+                          <option key={m.value} value={m.value}>
+                            {m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                  <button type="button" className="settings-btn is-mini ghost" disabled={dshRefreshing} onClick={refreshDshModels}>
+                    {dshRefreshing ? '同步中…' : '刷新模型'}
+                  </button>
+                </>
+              )}
+            </div>
           </div>
         </section>
 
@@ -877,10 +996,20 @@ export default function SettingsPage() {
               ? 'macOS 14.2+ 直接监听系统声音，无需虚拟声卡。字幕框可直接拖边缘或右下角改大小（双击右下角恢复自动高度），悬停点 ⚙ 可随时切显示内容。'
               : '听电脑正在播放的视频、直播或会议，需要配合虚拟声卡（可在下方高级设置中选设备）。'}
           </p>
-          <div className="preset-summary" style={{ marginBottom: 12 }}>
+          <div className="preset-summary" style={{ marginBottom: 12, alignItems: 'center' }}>
             <span>采集：{liveTapOk ? '系统音频直采（已支持）' : '虚拟声卡 / 麦克风'}</span>
             <span>·</span>
             <span>瞬时滚字草稿：{liveDraftReady ? '已启用（本地 SenseVoice）' : '未安装 SenseVoice，使用云端直出'}</span>
+            {liveTapOk ? (
+              <button
+                type="button"
+                className="settings-btn is-mini ghost"
+                onClick={() => sendJSON(`${API}/live/open-privacy`, 'POST', {}).catch(() => {})}
+                title="前往 macOS 系统设置 → 隐私与安全性 → 录屏与系统录音"
+              >
+                打开系统录音权限设置
+              </button>
+            ) : null}
           </div>
           <div className="settings-fields">
             <label className="field-row">
@@ -1041,6 +1170,25 @@ export default function SettingsPage() {
                     ) : null}
                   </div>
                   {modelListNote ? <p className="settings-status">{modelListNote}</p> : null}
+                  <label className="field-row">
+                    <span>自定义 API Key</span>
+                    <input
+                      type="password"
+                      value={apiKey}
+                      onChange={(event) => setApiKey(event.target.value)}
+                      onBlur={commitApiKey}
+                      onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); commitApiKey() } }}
+                      placeholder={hasKey ? `已保存 ${trConfig?.apiKeyMasked || 'sk-****'}（可选，仅自定义网关用）` : 'sk-...（可选，仅不使用 DSH 通道时填写）'}
+                      spellCheck={false}
+                    />
+                    {apiKey.trim() ? (
+                      <button type="button" className="settings-btn is-mini" disabled={saving === 'key'} onClick={commitApiKey}>
+                        {saving === 'key' ? '保存中…' : '保存'}
+                      </button>
+                    ) : (
+                      <span className="settings-status">{hasKey ? '已配置' : '未填写'}</span>
+                    )}
+                  </label>
                 </div>
               </div>
 
@@ -1192,6 +1340,36 @@ export default function SettingsPage() {
                     ) : null}
                   </>
                 ) : null}
+                <div className="model-row" style={{ marginTop: 12, borderTop: '1px solid var(--line-soft)', paddingTop: 12 }}>
+                  <div className="model-main">
+                    <span className="model-name">小宇宙离线音频缓存</span>
+                    <span className="model-meta">
+                      共 {xyzCache.files} 个音频 · {fmtBytes(xyzCache.bytes)}（清理后不影响已生成的字幕与译文）
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="settings-btn ghost model-remove"
+                    disabled={!xyzCache.bytes || xyzClearing}
+                    onClick={async () => {
+                      setXyzClearing(true)
+                      setError('')
+                      try {
+                        const res = await fetch(`${API}/xyz/cache`, { method: 'DELETE' })
+                        const data = await res.json().catch(() => ({}))
+                        if (!res.ok) throw new Error(data.error || '清理失败')
+                        setXyzCache({ files: Number(data.files) || 0, bytes: Number(data.bytes) || 0 })
+                        flash(`已清理 ${data.removedFiles || 0} 个缓存音频，释放 ${fmtBytes(data.freedBytes || 0)}`)
+                      } catch (err) {
+                        setError(err.message)
+                      } finally {
+                        setXyzClearing(false)
+                      }
+                    }}
+                  >
+                    {xyzClearing ? '清理中…' : '清理音频缓存'}
+                  </button>
+                </div>
               </div>
 
               {/* 4.4 实时字幕音频采集设备 */}

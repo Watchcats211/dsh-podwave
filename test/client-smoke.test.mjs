@@ -13,7 +13,9 @@ test('SettingsPage has no modelOptions TDZ crash and no __saved literal value bu
   assert.doesNotMatch(src, /const asrChoices = .*modelOptions/, '不得在声明前引用 modelOptions')
   assert.doesNotMatch(src, /value="__saved"/, '不得用 __saved 作为下拉值')
   assert.match(src, /\$\{API\}\/preset|api\/preset/, '应包含一键方案切换接口')
-  assert.match(src, /DeepSeek Key/, 'API Key 输入框应常驻可见')
+  assert.match(src, /\$\{API\}\/dsh\/models/, '应拉取 DSH 已接入的模型列表')
+  assert.match(src, /asrChannel/, '应提供线上转写通道选择')
+  assert.match(src, /dshRoute/, '应提供 DSH 翻译模型选择')
   assert.match(src, /高级设置/, '低频技术项应折叠进高级设置')
 })
 

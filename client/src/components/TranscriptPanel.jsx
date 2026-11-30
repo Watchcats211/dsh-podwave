@@ -6,6 +6,83 @@ import SubtitleSize from './SubtitleSize.jsx'
 import { fmtTime } from '../lib/format.js'
 import { resolveSpeaker } from '../lib/speaker.js'
 
+// 单行字幕独立 memo：播放进度每 400ms 跳动时，仅活跃行切换才会重绘至多两行，长字幕零卡顿。
+const TranscriptSegRow = React.memo(function TranscriptSegRow({
+  line,
+  index,
+  isActive,
+  isEditing,
+  isLast,
+  draft,
+  target,
+  speakers,
+  editRef,
+  onSeek,
+  onDraftChange,
+  onSaveLine,
+  onCancelEdit,
+  onSplitLine,
+  onMergeLine,
+  onEditLine,
+  onRetranslateLine,
+}) {
+  const spk = resolveSpeaker(line.speaker, speakers)
+  return (
+    <div
+      data-seg={index}
+      className={`seg-row ${isActive ? 'active' : ''} ${isEditing ? 'is-editing' : ''}`}
+      role="button"
+      tabIndex={0}
+      title={`跳转到 ${fmtTime(line.start)}`}
+      onClick={() => onSeek(line.start)}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          onSeek(line.start)
+        }
+      }}
+    >
+      <span className="seg-time">{fmtTime(line.start)}</span>
+      {isEditing ? (
+        <span className="seg-edit" onClick={(event) => event.stopPropagation()}>
+          <textarea
+            ref={editRef}
+            value={draft}
+            rows={Math.min(4, Math.max(2, Math.ceil((draft.length || 1) / 40)))}
+            onChange={(event) => onDraftChange(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) onSaveLine(line.id)
+              if (event.key === 'Escape') onCancelEdit()
+            }}
+          />
+          <span className="seg-edit-actions">
+            <button className="seg-tool" onClick={() => onSaveLine(line.id)}>保存</button>
+            <button className="seg-tool" onClick={() => onSplitLine(line.id, editRef.current?.selectionStart ?? Math.floor(draft.length / 2))}>拆分</button>
+            {target && onRetranslateLine ? (
+              <button className="seg-tool" title="只重翻这一行的译文" onClick={() => onRetranslateLine(line)}>重翻</button>
+            ) : null}
+            <button className="seg-tool" onClick={onCancelEdit}>取消</button>
+          </span>
+        </span>
+      ) : (
+        <>
+          {spk ? <span className={`seg-speaker spk-${spk.index % 5}`}>{spk.label}</span> : null}
+          <span className="seg-text">
+            {line.text}
+            {line.translations?.[target] ? <span className="seg-trans">{line.translations[target]}</span> : null}
+          </span>
+          <span className="seg-tools">
+            <button className="seg-tool" title="编辑这一行" onClick={(event) => { event.stopPropagation(); onEditLine(line) }}>✎</button>
+            {!isLast ? (
+              <button className="seg-tool" title="与下一行合并" onClick={(event) => { event.stopPropagation(); onMergeLine(line.id) }}>⇣</button>
+            ) : null}
+          </span>
+        </>
+      )}
+    </div>
+  )
+})
+
 export default function TranscriptPanel({ transcript, status, progress, stage, chunks, queued, elapsed, error, position, onSeek, onClose, onStart, onCancel, target, job, onChangeTarget, onTranslate, onRetranslate = null, onRetranslateLine = null, onOpenSettings, inline = false, editingId = null, draft = '', onDraftChange, onEditLine, onSaveLine, onCancelEdit, onSplitLine, onMergeLine, onValidate, onResegment, issues = [], fontSize = 15, onFontSize = null, width = null, height = null, onResize = null }) {
   const bodyRef = useRef(null)
   const editRef = useRef(null)
@@ -243,62 +320,26 @@ export default function TranscriptPanel({ transcript, status, progress, stage, c
         ) : null}
         {transcript ? (
           transcript.lines.map((line, index) => (
-            <div
+            <TranscriptSegRow
               key={line.id}
-              data-seg={index}
-              className={`seg-row ${index === activeIndex ? 'active' : ''} ${editingId === line.id ? 'is-editing' : ''}`}
-              role="button"
-              tabIndex={0}
-              title={`跳转到 ${fmtTime(line.start)}`}
-              onClick={() => onSeek(line.start)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault()
-                  onSeek(line.start)
-                }
-              }}
-            >
-              <span className="seg-time">{fmtTime(line.start)}</span>
-              {editingId === line.id ? (
-                <span className="seg-edit" onClick={(event) => event.stopPropagation()}>
-                  <textarea
-                    ref={editRef}
-                    value={draft}
-                    rows={Math.min(4, Math.max(2, Math.ceil((draft.length || 1) / 40)))}
-                    onChange={(event) => onDraftChange(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) onSaveLine(line.id)
-                      if (event.key === 'Escape') onCancelEdit()
-                    }}
-                  />
-                  <span className="seg-edit-actions">
-                    <button className="seg-tool" onClick={() => onSaveLine(line.id)}>保存</button>
-                    <button className="seg-tool" onClick={() => onSplitLine(line.id, editRef.current?.selectionStart ?? Math.floor(draft.length / 2))}>拆分</button>
-                    {target && onRetranslateLine ? (
-                      <button className="seg-tool" title="只重翻这一行的译文" onClick={() => onRetranslateLine(line)}>重翻</button>
-                    ) : null}
-                    <button className="seg-tool" onClick={onCancelEdit}>取消</button>
-                  </span>
-                </span>
-              ) : (
-                <>
-                  {(() => {
-                    const spk = resolveSpeaker(line.speaker, transcript.speakers)
-                    return spk ? <span className={`seg-speaker spk-${spk.index % 5}`}>{spk.label}</span> : null
-                  })()}
-                  <span className="seg-text">
-                    {line.text}
-                    {line.translations?.[target] ? <span className="seg-trans">{line.translations[target]}</span> : null}
-                  </span>
-                  <span className="seg-tools">
-                    <button className="seg-tool" title="编辑这一行" onClick={(event) => { event.stopPropagation(); onEditLine(line) }}>✎</button>
-                    {index < transcript.lines.length - 1 ? (
-                      <button className="seg-tool" title="与下一行合并" onClick={(event) => { event.stopPropagation(); onMergeLine(line.id) }}>⇣</button>
-                    ) : null}
-                  </span>
-                </>
-              )}
-            </div>
+              line={line}
+              index={index}
+              isActive={index === activeIndex}
+              isEditing={editingId === line.id}
+              isLast={index === transcript.lines.length - 1}
+              draft={editingId === line.id ? draft : ''}
+              target={target}
+              speakers={transcript.speakers}
+              editRef={editRef}
+              onSeek={onSeek}
+              onDraftChange={onDraftChange}
+              onSaveLine={onSaveLine}
+              onCancelEdit={onCancelEdit}
+              onSplitLine={onSplitLine}
+              onMergeLine={onMergeLine}
+              onEditLine={onEditLine}
+              onRetranslateLine={onRetranslateLine}
+            />
           ))
         ) : running ? (
           <div className="transcript-status">

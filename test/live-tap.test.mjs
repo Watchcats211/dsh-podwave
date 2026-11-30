@@ -67,7 +67,7 @@ test('tapSupport: 有覆盖时报告可用', () => {
   if (process.platform === 'darwin') assert.equal(support.supported, true)
 })
 
-test('startTap: 扫目录 → 解码 → 切句 → 交出 WAV，停止后清理', async () => {
+test('startTap: 扫目录 → 解码 → 切句 → 交出 WAV，停止后清理', { skip: process.platform !== 'darwin' }, async () => {
   const segments = []
   const levels = []
   const started = await tap.startTap({
@@ -97,7 +97,7 @@ test('startTap: 扫目录 → 解码 → 切句 → 交出 WAV，停止后清理
   await new Promise((resolve) => setTimeout(resolve, 300))
 })
 
-test('startTap: 零 WAV 输出时触发看门狗提示，且复用时更新回调', async () => {
+test('startTap: 零 WAV 输出时触发看门狗提示，且复用时更新回调', { skip: process.platform !== 'darwin' }, async () => {
   const silentScript = path.join(home, 'silent-tap.mjs')
   fs.writeFileSync(silentScript, 'process.stdout.write("{\\"ready\\":true}\\n"); setInterval(() => {}, 1000)\n', 'utf8')
   const silentShim = path.join(home, 'silent-tap')
@@ -122,7 +122,7 @@ test('startTap: 零 WAV 输出时触发看门狗提示，且复用时更新回�
   }
 })
 
-test('startTap: 二进制不存在时给出可读错误', async () => {
+test('startTap: 二进制不存在时给出可读错误', { skip: process.platform !== 'darwin' }, async () => {
   process.env.PODWAVE_AUDIO_TAP_BIN = path.join(home, 'missing-binary')
   try {
     await assert.rejects(() => tap.startTap({ onSegment: () => {} }), /ENOENT|spawn|找不到/)

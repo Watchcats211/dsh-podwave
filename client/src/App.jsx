@@ -18,6 +18,70 @@ const API = '/podwave/api'
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
+// 单集列表独立 memo：播放进度跳动（400ms）不再重绘整张列表，长列表播放期 CPU 占用趋近于零。
+const EpisodeList = React.memo(function EpisodeList({
+  visible,
+  progress,
+  currentId,
+  playing,
+  batchMode,
+  selected,
+  onOpenEpisode,
+  onToggleSelected,
+  onToggleFavorite,
+}) {
+  return (
+    <div className="episode-list">
+      {visible.map((item, index) => {
+        const saved = progress[item.id]
+        const ratio = saved && item.duration ? saved.position / item.duration : 0
+        const finished = ratio >= 0.97
+        const pct = Math.min(100, Math.max(0, ratio * 100))
+        const active = currentId === item.id
+        return (
+          <button
+            key={item.id}
+            className={`row ${active ? 'is-current' : ''} ${finished ? 'is-finished' : ''} ${batchMode && selected.includes(item.id) ? 'is-selected' : ''}`}
+            onClick={() => (batchMode ? onToggleSelected(item.id) : onOpenEpisode(item, true))}
+          >
+            <span className="col-index row-index">
+              {batchMode ? (
+                selected.includes(item.id) ? <span className="row-check"><Icon name="check" size={14} /></span> : null
+              ) : active && playing ? <span className="playing-bars"><i /><i /><i /></span> : index + 1}
+            </span>
+            <span className="row-main">
+              <Cover item={item} size={40} />
+              <span className="row-text">
+                <span className="row-title">{item.title}</span>
+                <span className="row-meta">
+                  <span className="row-meta-text">{item.artist}{item.album ? ` · ${item.album}` : ''} · {fmtDate(item.mtime)}</span>
+                  {item.hasTranscript ? <span className="row-badge">字幕</span> : null}
+                  {item.hasTranslation ? <span className="row-badge is-bilingual">双语</span> : null}
+                </span>
+              </span>
+            </span>
+            <span className="col-duration row-duration">{fmtDuration(item.duration)}</span>
+            <span
+              className={`row-star ${item.favorite ? 'is-on' : ''}`}
+              role="button"
+              title={item.favorite ? '取消收藏' : '收藏'}
+              onClick={(event) => {
+                event.stopPropagation()
+                onToggleFavorite(item)
+              }}
+            >
+              ★
+            </span>
+            <span className="col-progress row-progress">
+              {finished ? <span className="finished-mark"><Icon name="check" size={14} /> 已播完</span> : pct > 0 ? <span className="mini-track"><span style={{ width: `${pct}%` }} /></span> : null}
+            </span>
+          </button>
+        )
+      })}
+    </div>
+  )
+})
+
 async function getJSON(url) {
   const res = await fetch(url)
   if (!res.ok) {
@@ -658,7 +722,7 @@ export default function App() {
       const displayMode = ['original', 'bilingual', 'translation'].includes(info.displayMode) ? info.displayMode : 'bilingual'
       setLiveDisplayMode(displayMode)
       if (!info.ready) {
-        throw new Error('还没有填 DeepSeek API key。设置 →「翻译」里填一个，转写和实时字幕都能用')
+        throw new Error('当前没有可用的线上语音识别通道。请先在 DSH 登录 DeepSeek 账号，或在「设置 → 播客」检查转写通道')
       }
       // 记住的上次设备优先；没有就挑一个最像「系统声音」的（BlackHole / VB-Cable 之类）。
       let deviceId = info.deviceId || ''
@@ -1190,11 +1254,11 @@ export default function App() {
     }
   }
 
-  const toggleFavorite = (item) => {
+  const toggleFavorite = useCallback((item) => {
     const favorite = !item.favorite
     setItems((list) => list.map((entry) => (entry.id === item.id ? { ...entry, favorite } : entry)))
     sendJSON(`${API}/episodes/${item.id}/favorite`, 'PUT', { favorite }).catch((error) => flash(error.message))
-  }
+  }, [flash])
 
   const removeEpisodes = async (ids) => {
     if (!ids.length) return
@@ -1766,7 +1830,7 @@ export default function App() {
         <div className="brand">
           <span className="brand-mark"><Icon name="wave" size={16} /></span>
           <span className="brand-name">Podwave</span>
-          <span className="brand-version">0.12</span>
+          <span className="brand-version">0.13</span>
           <button className="icon-btn brand-collapse" title="收起侧边栏" onClick={toggleNav}>
             <Icon name="chevron-left" size={16} />
           </button>
@@ -2224,51 +2288,17 @@ export default function App() {
               {items.length > 0 && folderView ? <button className="btn" onClick={() => setFolderView('')}>清除文件夹筛选</button> : null}
             </div>
           ) : (
-            <div className="episode-list">
-              {visible.map((item, index) => {
-                const pct = progressPct(item)
-                const active = current?.id === item.id
-                return (
-                  <button
-                    key={item.id}
-                    className={`row ${active ? 'is-current' : ''} ${isFinished(item) ? 'is-finished' : ''} ${batchMode && selected.includes(item.id) ? 'is-selected' : ''}`}
-                    onClick={() => (batchMode ? toggleSelected(item.id) : openEpisode(item, true))}
-                  >
-                    <span className="col-index row-index">
-                      {batchMode ? (
-                        selected.includes(item.id) ? <span className="row-check"><Icon name="check" size={14} /></span> : null
-                      ) : active && playing ? <span className="playing-bars"><i /><i /><i /></span> : index + 1}
-                    </span>
-                    <span className="row-main">
-                      <Cover item={item} size={40} />
-                      <span className="row-text">
-                        <span className="row-title">{item.title}</span>
-                        <span className="row-meta">
-                          <span className="row-meta-text">{item.artist}{item.album ? ` · ${item.album}` : ''} · {fmtDate(item.mtime)}</span>
-                          {item.hasTranscript ? <span className="row-badge">字幕</span> : null}
-                          {item.hasTranslation ? <span className="row-badge is-bilingual">双语</span> : null}
-                        </span>
-                      </span>
-                    </span>
-                    <span className="col-duration row-duration">{fmtDuration(item.duration)}</span>
-                    <span
-                      className={`row-star ${item.favorite ? 'is-on' : ''}`}
-                      role="button"
-                      title={item.favorite ? '取消收藏' : '收藏'}
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        toggleFavorite(item)
-                      }}
-                    >
-                      ★
-                    </span>
-                    <span className="col-progress row-progress">
-                      {isFinished(item) ? <span className="finished-mark"><Icon name="check" size={14} /> 已播完</span> : pct > 0 ? <span className="mini-track"><span style={{ width: `${pct}%` }} /></span> : null}
-                    </span>
-                  </button>
-                )
-              })}
-            </div>
+            <EpisodeList
+              visible={visible}
+              progress={progress}
+              currentId={current?.id}
+              playing={playing}
+              batchMode={batchMode}
+              selected={selected}
+              onOpenEpisode={openEpisode}
+              onToggleSelected={toggleSelected}
+              onToggleFavorite={toggleFavorite}
+            />
           )}
         </section>
           </>

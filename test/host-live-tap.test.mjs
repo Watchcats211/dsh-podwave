@@ -61,7 +61,7 @@ function fakeUpstream() {
   })
 }
 
-test('host: 系统音频采集接口（开始 → 轮询 → 停止 → 保存）', async () => {
+test('host: 系统音频采集接口（开始 → 轮询 → 停止 → 保存）', { skip: process.platform !== 'darwin' }, async () => {
   const upstream = fakeUpstream()
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
   const upstreamBase = `http://127.0.0.1:${upstream.address().port}`

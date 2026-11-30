@@ -12,6 +12,7 @@ import { loadModelConfig, localModelMeta, modelDir } from './models.js'
 import { ffmpegPath, ffprobePath, killTree, venvBin, venvPython } from './platform.js'
 import { getSection } from './config.js'
 import { API_CHUNK_SECONDS, REALTIME_CHUNK_SECONDS, asrApiConfig, asrProvider, buildApiLines, transcribeChunk } from './asr-api.js'
+import { ensureDshAsrReady } from './dsh.js'
 import { artifactByDir } from './catalog.js'
 import { assignSpeakers, diarizeInfo, runDiarization } from './diarize.js'
 import { resegmentLines } from './segment.js'
@@ -134,6 +135,9 @@ export function runtimeInfo() {
     modelName: model.name,
     cli: cliPath,
     api: { base: api.base, url: api.url, hasKey: api.hasKey },
+    asrChannel: api.asrChannel,
+    asrChannels: api.channels,
+    activeAsrChannel: api.activeChannel,
     hotwords: config.hotwords,
     chunkMinutes: config.chunkMinutes,
     diarize: config.diarize,
@@ -927,7 +931,7 @@ function preferredTranslateTarget() {
   return target === 'en' ? 'en' : 'zh'
 }
 
-async function translateLiveLines(lines, cache, target = preferredTranslateTarget()) {
+async function translateLiveLines(lines, cache, target = preferredTranslateTarget(), { shouldContinue } = {}) {
   const config = loadTranslateConfig()
   if (config.autoAfterTranscribe === false || !canTranslate(config.provider)) return 0
   const batch = []
@@ -940,7 +944,7 @@ async function translateLiveLines(lines, cache, target = preferredTranslateTarge
     batch.push({ id: text, text })
   }
   if (!batch.length) return 0
-  const result = await translateItems(batch, target, { provider: config.provider })
+  const result = await translateItems(batch, target, { provider: config.provider, shouldContinue })
   for (const [key, value] of result) cache.set(key, value)
   return result.size
 }
@@ -1532,10 +1536,28 @@ async function runApiJob(item) {
     const liveTranslations = new Map()
     const live = realtime ? await createLiveSpeakers().catch(() => null) : null
 
-    // 4 个 worker 会同时完成，预览必须串行落盘，否则两个 writeFile 交错会把 JSON 写坏。
+    // 4 个 worker 会同时完成，预览必须串行落盘且合并排队；
+    // 先把已识别的原文/已有译文落盘，再异步跟进翻译，避免慢翻译卡住 ASR 工人继续切下一块。
     let publishChain = Promise.resolve()
-    const publishLivePreview = () => {
-      publishChain = publishChain.then(() => doPublishLivePreview()).catch(() => {})
+    let previewQueued = false
+    let previewRunning = false
+    const scheduleLivePreview = () => {
+      if (previewRunning) {
+        previewQueued = true
+        return publishChain
+      }
+      previewRunning = true
+      publishChain = publishChain
+        .then(async () => {
+          do {
+            previewQueued = false
+            if (cancelRequested.has(key)) break
+            await doPublishLivePreview().catch(() => {})
+          } while (previewQueued && !cancelRequested.has(key))
+        })
+        .finally(() => {
+          previewRunning = false
+        })
       return publishChain
     }
 
@@ -1546,14 +1568,22 @@ async function runApiJob(item) {
       const liveTarget = preferredTranslateTarget()
       const liveProvider = loadTranslateConfig().provider || 'dsh'
       if (live) await live.labelLines(preview.lines, plan.parts).catch(() => {})
-      await translateLiveLines(preview.lines, liveTranslations, liveTarget).catch(() => {})
       applyLiveTranslations(preview.lines, liveTranslations, liveTarget)
       const built = buildPreview(episode, plan, preview)
-      built.model = 'deepseek-asr'
+      built.model = asrApiConfig().activeChannel?.id || 'deepseek-asr'
       if (liveTranslations.size) built.providers = { [liveTarget]: liveProvider }
       if (live) built.speakers = live.speakers()
       await saveTranscript(built).catch(() => {})
       partialWritten = true
+      if (cancelRequested.has(key)) return
+      const newlyTranslated = await translateLiveLines(preview.lines, liveTranslations, liveTarget, {
+        shouldContinue: () => !cancelRequested.has(key),
+      }).catch(() => 0)
+      if (newlyTranslated > 0 && !cancelRequested.has(key)) {
+        applyLiveTranslations(built.lines, liveTranslations, liveTarget)
+        built.providers = { [liveTarget]: liveProvider }
+        await saveTranscript(built).catch(() => {})
+      }
     }
 
     upsertJob({
@@ -1615,16 +1645,16 @@ async function runApiJob(item) {
           chunks: { total: plan.parts.length, done: doneCount, current: part.index + 1 },
           progress: progressOf(plan, doneSeconds, 0),
         })
-        // 实时：每块都发一次，字幕才跟得上；批量：每完成五分之一写一次预览。
+        // 实时：触发后台预览（不阻塞 ASR 工人）；批量：每完成五分之一写一次预览。
         const step = Math.max(1, Math.round(plan.parts.length / 5))
         if (realtime) {
-          await publishLivePreview().catch(() => {})
+          scheduleLivePreview()
         } else if (doneCount - lastPreview >= step) {
           lastPreview = doneCount
           const preview = mergedFromResults(plan, resultsDir)
           if (preview.lines.length) {
             const built = buildPreview(episode, plan, preview)
-            built.model = 'deepseek-asr'
+            built.model = asrApiConfig().activeChannel?.id || 'deepseek-asr'
             await saveTranscript(built).catch(() => {})
             partialWritten = true
           }
@@ -1633,6 +1663,7 @@ async function runApiJob(item) {
     }
 
     await Promise.all(Array.from({ length: Math.min(API_CONCURRENCY, pending.length) }, () => worker()))
+    if (realtime) await publishChain.catch(() => {})
     if (cancelRequested.has(key)) throw new Error('用户取消了转写')
     const counts = countResults(resultsDir, plan)
     if (counts.count < plan.parts.length) throw new Error('部分音频块没有识别结果')
@@ -1717,13 +1748,16 @@ async function runApiJob(item) {
 // realtime=true：边播边转（12 秒小块、按播放头挑块、每块立刻出字幕/译文/说话人）。
 // 只有云端 API 支持这种走法；本地引擎是整段 batch 的，忽略 realtime 走普通流程。
 export async function startTranscription(episode, { force = false, resume = false, realtime = false } = {}) {
-  const info = runtimeInfo()
-  // 云端只要一把 key：不装 python 运行时、不下 2.4G 模型也能转写，这就是「装好就能用」。
-  // 本地才检查运行时和模型，缺了就让用户去设置里一键装。
+  let info = runtimeInfo()
+  // 云端优先复用 DSH 已接账号/凭证，也可在高级设置里自填 Key。
+  if (info.provider === 'api' && !info.api.hasKey) {
+    await ensureDshAsrReady()
+    info = runtimeInfo()
+  }
   if (info.provider === 'api') {
     if (!info.api.hasKey) {
       throw Object.assign(
-        new Error('还没有填 DeepSeek API key。去「设置 → 播客 → 转写」填一个，或者切换成本地模型（免费但需要先下载模型）'),
+        new Error('当前没有可用的语音识别通道。请先在 DSH 登录账号或配置模型，或在高级设置里填写 DeepSeek API key / 切换本地模型'),
         { status: 400 },
       )
     }

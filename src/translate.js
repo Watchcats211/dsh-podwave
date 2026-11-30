@@ -10,6 +10,7 @@ import { readTranscript, saveTranscript } from './transcribe.js'
 import { loadModelConfig, modelDir } from './models.js'
 import { buildUserPrompt, translateWithLlama } from './llama.js'
 import { getSection, updateSection } from './config.js'
+import { defaultDshSelection, getDshContext, parseDshRoute, setDshContext as setBridgeContext } from './dsh.js'
 import { getJob, jobKey, upsertJob } from './jobs.js'
 import { venvPython } from './platform.js'
 import { artifactByDir } from './catalog.js'
@@ -18,7 +19,8 @@ import { artifactByDir } from './catalog.js'
 const PYTHON = venvPython()
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'translate_local.py')
 const SERVER_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'translate_server.py')
-const DSH_BATCH_SIZE = 20
+const DSH_BATCH_SIZE = 40
+const DSH_CONCURRENCY = 3
 const LOCAL_BATCH_SIZE = 15
 const LOCAL_WORKER_IDLE_MS = 120_000
 
@@ -61,44 +63,76 @@ export function saveConfig(patch) {
   }
   // 用户亲手选了引擎就记一笔，别让「老配置迁移」下次又改回去。
   if (typeof rest.provider === 'string') rest.providerPinned = true
+  if (typeof rest.dshRoute === 'string') rest.dshRoute = rest.dshRoute.trim()
   if (Object.keys(rest).length) updateSection('translate', rest)
   return loadConfig()
 }
 
 // 默认翻译通道走 DeepSeek Harness 自己的模型：插件不再单独存 API 地址、密钥和模型名，
-// 用户在 DSH 里选的是哪个模型，这里就用哪个（agentDefaultModel）。只留一个模型选择界面。
-let dshContext = null
-
+// 可跟随 DSH 默认模型，也可直接从 DSH 已接入的模型列表里固定选一个。
 export function setDshContext(ctx) {
-  dshContext = ctx || null
+  setBridgeContext(ctx)
 }
 
 // DSH 的网关（opencode-go 之类）按会话路由，缺 sessionId 会直接 400，插件自带一个固定会话号。
 const DSH_SESSION = 'dsh-podwave-translate'
+const DSH_SYSTEM_PROMPT =
+  'You are a fast, accurate podcast subtitle translator. Translate each numbered line directly without explanation, commentary, or merging lines. Output strictly numbered lines in the format "1. translation" matching the exact input line count.'
 
-export function dshSelection() {
-  try {
-    const selection = dshContext?.get?.('agentDefaultModel')?.currentSelection?.()
-    if (!selection?.provider || !selection?.model) return null
-    return { provider: selection.provider, model: selection.model, label: `${selection.provider} / ${selection.model}` }
-  } catch {
-    return null
+/**
+ * 为字幕翻译挑选最轻量、低延迟的思考档位：优先关闭思考（off/none/minimal），其次用最低档（low）或最小 budget。
+ */
+export function pickFastReasoningEffort(model) {
+  const efforts = Array.isArray(model?.reasoning?.efforts) ? model.reasoning.efforts : []
+  if (!efforts.length) return undefined
+  for (const preferred of ['off', 'none', 'minimal', 'low']) {
+    const hit = efforts.find((item) => item?.id === preferred)
+    if (hit) return hit.id
   }
+  const budget = efforts
+    .filter((item) => typeof item?.id === 'string' && item.id.startsWith('budget:'))
+    .sort((a, b) => Number(a.id.slice(7)) - Number(b.id.slice(7)))[0]
+  if (budget) return budget.id
+  return efforts[0]?.id
 }
 
-async function requestDshBatch(llm, route, batch, target) {
-  const call = await llm.prepareCall({
-    provider: route.provider,
-    model: route.model,
-    maxTokens: Math.min(4096, batch.length * 100 + 256),
-  })
+export function dshSelection() {
+  const config = loadConfig()
+  const pinned = parseDshRoute(config.dshRoute)
+  if (pinned && getDshContext()?.get?.('llm')) {
+    return {
+      provider: pinned.provider,
+      model: pinned.model,
+      label: `${pinned.provider} / ${pinned.model}`,
+      pinned: true,
+    }
+  }
+  return defaultDshSelection()
+}
+
+async function requestDshBatch(llm, route, batch, target, { signal, sessionId = DSH_SESSION } = {}) {
+  const maxTokens = Math.min(8192, Math.max(4096, batch.length * 120 + 1536))
+  const call = await llm.prepareCall(
+    {
+      provider: route.provider,
+      model: route.model,
+      maxTokens,
+    },
+    signal,
+    (controls, model) => {
+      const effort = pickFastReasoningEffort(model)
+      return effort === undefined ? controls : { ...controls, reasoningEffort: effort }
+    },
+  )
   let text = ''
   for await (const chunk of call.stream({
     ...call.config,
+    system: DSH_SYSTEM_PROMPT,
     messages: [
       { role: 'user', content: [{ type: 'text', text: buildUserPrompt(batch, target) }], source: { kind: 'dsh-podwave' } },
     ],
-    sessionId: DSH_SESSION,
+    sessionId,
+    ...(signal ? { signal } : {}),
   })) {
     if (chunk.type === 'text-delta') text += chunk.text
     else if (chunk.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) {
@@ -111,33 +145,80 @@ async function requestDshBatch(llm, route, batch, target) {
   if (batch.length > 1) {
     const mid = Math.ceil(batch.length / 2)
     const merged = new Map()
-    for (const [index, value] of await requestDshBatch(llm, route, batch.slice(0, mid), target)) merged.set(index, value)
-    for (const [index, value] of await requestDshBatch(llm, route, batch.slice(mid), target)) merged.set(index + mid, value)
+    for (const [index, value] of await requestDshBatch(llm, route, batch.slice(0, mid), target, { signal, sessionId })) merged.set(index, value)
+    for (const [index, value] of await requestDshBatch(llm, route, batch.slice(mid), target, { signal, sessionId })) merged.set(index + mid, value)
     return merged
   }
   const single = String(parsed.get(1) || text.trim().replace(/^\d+[.、)]\s*/, '')).trim()
   return single ? new Map([[1, single]]) : new Map()
 }
 
-export async function translateWithDsh(items, target, { onBatch, shouldContinue = () => true } = {}) {
-  const llm = dshContext?.get?.('llm')
+export async function translateWithDsh(items, target, { onBatch, shouldContinue = () => true, concurrency = DSH_CONCURRENCY, batchSize = DSH_BATCH_SIZE } = {}) {
+  const llm = getDshContext()?.get?.('llm')
   const route = dshSelection()
   if (!llm || !route) throw Object.assign(new Error('当前没有可用的 DSH 模型，先在 DSH 里选一个模型'), { status: 503 })
-  const result = new Map()
-  for (let start = 0; start < items.length; start += DSH_BATCH_SIZE) {
-    if (!shouldContinue()) throw new Error('翻译已取消')
-    const batch = items.slice(start, start + DSH_BATCH_SIZE)
-    const parsed = await requestDshBatch(llm, route, batch, target)
-    const batchMap = new Map()
-    batch.forEach((line, index) => {
-      const value = parsed.get(index + 1)
-      if (value) {
-        result.set(line.id, value)
-        batchMap.set(line.id, value)
-      }
-    })
-    if (batchMap.size) await onBatch?.(batchMap, batch)
+  if (!items.length) return new Map()
+
+  const batches = []
+  for (let start = 0; start < items.length; start += batchSize) {
+    batches.push(items.slice(start, start + batchSize))
   }
+
+  const result = new Map()
+  const abortController = new AbortController()
+  let nextIndex = 0
+  let notifyChain = Promise.resolve()
+  let firstError = null
+
+  const enqueueSave = (batchMap, batch) => {
+    if (!batchMap.size || !onBatch) return Promise.resolve()
+    const runSave = notifyChain.then(() => onBatch(batchMap, batch))
+    notifyChain = runSave.catch(() => {})
+    return runSave
+  }
+
+  const workerCount = Math.min(Math.max(1, concurrency), batches.length)
+  const worker = async (workerIndex) => {
+    const sessionId = workerIndex === 0 ? DSH_SESSION : `${DSH_SESSION}-${workerIndex}`
+    for (;;) {
+      if (firstError || abortController.signal.aborted) return
+      if (!shouldContinue()) {
+        const err = new Error('翻译已取消')
+        if (!firstError) firstError = err
+        abortController.abort()
+        throw err
+      }
+      const index = nextIndex
+      nextIndex += 1
+      if (index >= batches.length) return
+      const batch = batches[index]
+      const parsed = await requestDshBatch(llm, route, batch, target, { signal: abortController.signal, sessionId })
+      const batchMap = new Map()
+      batch.forEach((line, lineIndex) => {
+        const value = parsed.get(lineIndex + 1)
+        if (value) {
+          result.set(line.id, value)
+          batchMap.set(line.id, value)
+        }
+      })
+      await enqueueSave(batchMap, batch)
+    }
+  }
+
+  try {
+    await Promise.all(
+      Array.from({ length: workerCount }, (_, workerIndex) =>
+        worker(workerIndex).catch((err) => {
+          if (!firstError) firstError = err
+          abortController.abort()
+          throw err
+        }),
+      ),
+    )
+  } finally {
+    await notifyChain.catch(() => {})
+  }
+
   if (!result.size) throw new Error('模型没有返回可解析的译文')
   return result
 }
@@ -165,13 +246,16 @@ export function publicConfig() {
   const config = loadConfig()
   const local = currentLocalModel()
   const dsh = dshSelection()
+  const dshDefault = defaultDshSelection()
   return {
     provider: config.provider,
     target: config.target,
     autoAfterTranscribe: config.autoAfterTranscribe !== false,
+    dshRoute: config.dshRoute || '',
     dshProvider: dsh?.provider || '',
     dshModel: dsh?.model || '',
     dshLabel: dsh?.label || '',
+    dshDefaultLabel: dshDefault?.label || '',
     dshReady: Boolean(dsh),
     apiBase: config.apiBase,
     apiModel: config.apiModel,

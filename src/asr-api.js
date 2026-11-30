@@ -8,6 +8,7 @@
 // 切片、并发、落盘、合并都留在 transcribe.js 里，和本地引擎复用同一套流程。
 import fs from 'node:fs'
 import { getSection } from './config.js'
+import { ensureDshAsrReady, getDshAsrSnapshot, resolveActiveAsrChannel, transcribeViaDshChannel } from './dsh.js'
 
 export const API_ASR_PATH = '/v1/tools/asr'
 // 官方要求 ≤120 秒。留 20 秒余量：切片是按容器时间戳切的，
@@ -47,17 +48,39 @@ export function asrProvider() {
 }
 
 /**
- * 云端转写用到的端点与密钥。apiKey 留空时自动复用翻译那把 DeepSeek key ——
- * 用户填一次就能同时用转写和翻译，不用记两次。
+ * 云端转写用到的端点与通道。优先复用 DSH 已登录的 DeepSeek 账号、DSH 模型凭证、
+ * DSH 内置语音服务或已接 OpenAI 兼容语音模型；只有都没配时才回退到手动填写的 api.key。
  */
 export function asrApiConfig() {
   const api = getSection('api') || {}
   const translate = getSection('translate') || {}
+  const transcribe = getSection('transcribe') || {}
   const base = String(api.base || translate.apiBase || 'https://api.deepseek.com')
     .trim()
     .replace(/\/+$/, '')
   const key = String(api.key || translate.apiKey || '').trim()
-  return { base, url: `${base}${API_ASR_PATH}`, key, hasKey: Boolean(key) }
+  const asrChannel = String(transcribe.asrChannel || 'auto').trim() || 'auto'
+  const dshChannels = getDshAsrSnapshot()
+  const customChannel = key
+    ? { id: 'custom-api', kind: 'custom-api', label: '自定义 API Key', url: `${base}${API_ASR_PATH}`, key, ready: true }
+    : null
+  const channels = [...dshChannels, ...(customChannel ? [customChannel] : [])].map((ch) => ({
+    id: ch.id,
+    kind: ch.kind,
+    label: ch.label,
+    ready: Boolean(ch.ready),
+  }))
+  const active = resolveActiveAsrChannel(asrChannel, { base, key })
+  return {
+    base,
+    url: `${base}${API_ASR_PATH}`,
+    key,
+    hasKey: Boolean(active),
+    ready: Boolean(active),
+    asrChannel,
+    activeChannel: active ? { id: active.id, kind: active.kind, label: active.label } : null,
+    channels,
+  }
 }
 
 function describeFailure(status, payload) {
@@ -81,13 +104,26 @@ function sleep(ms) {
  * @returns {Promise<{text: string, durationMs: number}>}
  */
 export async function transcribeChunk(file, config = asrApiConfig(), { signal } = {}) {
-  if (!config.hasKey) {
-    throw Object.assign(new Error('还没有填 DeepSeek API key，去设置里填一个就能用云端转写'), { status: 400 })
+  let active = null
+  if (config?.activeChannel) {
+    active = resolveActiveAsrChannel(config.activeChannel.id, { base: config.base, key: config.key })
+  }
+  if (!active && !config?.hasKey) {
+    await ensureDshAsrReady()
+    const fresh = asrApiConfig()
+    active = resolveActiveAsrChannel(fresh.asrChannel, { base: fresh.base, key: fresh.key })
+    if (active) config = fresh
+  }
+  if (!active && !config?.hasKey) {
+    throw Object.assign(new Error('当前没有可用的语音识别通道：请先在 DSH 登录账号或配置模型，或在高级设置里填写 DeepSeek API key'), { status: 400 })
   }
   const bytes = await fs.promises.readFile(file)
   if (!bytes.length) throw new Error('音频块是空的')
   if (bytes.length > API_MAX_BYTES) {
     throw new Error(`音频块 ${(bytes.length / 1024 / 1024).toFixed(1)} MB，超过接口的 8 MB 上限`)
+  }
+  if (active && active.kind !== 'custom-api') {
+    return transcribeViaDshChannel(active, bytes, { signal })
   }
 
   let lastError = null

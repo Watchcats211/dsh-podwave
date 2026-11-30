@@ -31,7 +31,14 @@ function round2(value) {
 
 export function liveReady() {
   const config = asrApiConfig()
-  return { ready: config.hasKey, hasKey: config.hasKey, base: config.base }
+  return {
+    ready: config.hasKey,
+    hasKey: config.hasKey,
+    base: config.base,
+    asrChannel: config.asrChannel,
+    activeChannel: config.activeChannel,
+    channels: config.channels,
+  }
 }
 
 export function publicLiveSession(session) {

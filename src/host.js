@@ -41,6 +41,8 @@ import {
   proxyCover,
   getXyzItem,
   ensureEpisodeAudio,
+  xyzCacheStats,
+  clearXyzCache,
 } from './xyz.js'
 import {
   addFolder,
@@ -107,6 +109,8 @@ import { scan as scanSetup, plan as planSetup, install as installSetup, cancelSe
 import { getSection, platformDefaults, updateSection } from './config.js'
 import { diarizeInfo } from './diarize.js'
 import { closeLocalTranslator, getTranslationState, listApiModels, publicConfig, saveConfig, setDshContext, startTranslation, translateLine } from './translate.js'
+import { ensureDshAsrReady, listDshModels } from './dsh.js'
+import { asrApiConfig } from './asr-api.js'
 import { listModels, loadModelConfig, modelsDir, modelsMoveState, modelsSummary, removeModel, saveModelConfig, setModelsDir, setWorkspaceRoots, getWorkspaceRoot } from './models.js'
 import { findEpisode, getProviderById, listAllEpisodes } from './providers.js'
 // 设置页每次打开都会拉 /api/update；漏了这个 import 会让整页 500（v0.11.10 起就漏了）。
@@ -617,6 +621,12 @@ async function route(ctx, req, res) {
     await mediaReady
     return json(res, 200, { ok: true, app: 'podwave', version: PKG_VERSION, mediaBase, transcribe: runtimeInfo(), diarize: diarizeInfo(), translate: publicConfig() })
   }
+  if (method === 'GET' && routePath === 'api/dsh/models') {
+    await ensureDshAsrReady({ force: url.searchParams.get('force') === '1' })
+    const catalog = await listDshModels({ force: url.searchParams.get('force') === '1' })
+    const asr = asrApiConfig()
+    return json(res, 200, { ...catalog, asr: { channels: asr.channels, active: asr.activeChannel } })
+  }
   if (method === 'POST' && routePath === 'api/preset') {
     const body = await readJson(req)
     const preset = String(body?.preset || '').trim()
@@ -647,6 +657,7 @@ async function route(ctx, req, res) {
       }
       if (Object.keys(patch).length) saveModelConfig(patch)
     }
+    await ensureDshAsrReady()
     const section = getSection('transcribe') || {}
     return json(res, 200, {
       preset,
@@ -785,6 +796,30 @@ async function route(ctx, req, res) {
   if (method === 'POST' && routePath === 'api/xyz/public/play') {
     const body = await readJson(req)
     return json(res, 200, { item: playPublicEpisode(body?.pid, body?.eid) })
+  }
+  if (routePath === 'api/xyz/cache') {
+    if (method === 'GET') return json(res, 200, await xyzCacheStats())
+    if (method === 'DELETE') {
+      const cleared = await clearXyzCache()
+      return json(res, 200, { ok: true, ...cleared, ...(await xyzCacheStats()) })
+    }
+  }
+  if (method === 'POST' && routePath === 'api/xyz/cache/clear') {
+    const cleared = await clearXyzCache()
+    return json(res, 200, { ok: true, ...cleared, ...(await xyzCacheStats()) })
+  }
+  if (method === 'POST' && routePath === 'api/live/open-privacy') {
+    if (process.platform !== 'darwin') return json(res, 400, { ok: false, error: '仅支持 macOS' })
+    try {
+      const { spawn } = await import('node:child_process')
+      spawn('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture'], {
+        detached: true,
+        stdio: 'ignore',
+      }).unref()
+      return json(res, 200, { ok: true })
+    } catch {
+      return json(res, 500, { ok: false, error: '无法打开系统设置' })
+    }
   }
   if (method === 'POST' && routePath === 'api/scan') {
     scanLibrary().catch((error) => console.error('[dsh-podwave] scan failed:', error.message))
@@ -1159,7 +1194,7 @@ async function route(ctx, req, res) {
 
   if (routePath === 'api/transcribe/settings') {
     if (method === 'GET') {
-      // 密钥统一放在「DeepSeek API」那张卡片里，这里只回引擎选择；前端看 runtime.api.hasKey 判断填没填。
+      await ensureDshAsrReady()
       const section = getSection('transcribe') || {}
       return json(res, 200, { ...section, runtime: runtimeInfo() })
     }
@@ -1167,12 +1202,14 @@ async function route(ctx, req, res) {
       const body = await readJson(req)
       const patch = {}
       if (typeof body?.provider === 'string') patch.provider = body.provider === 'local' ? 'local' : 'api'
+      if (typeof body?.asrChannel === 'string') patch.asrChannel = body.asrChannel.trim() || 'auto'
       if (Array.isArray(body?.hotwords)) patch.hotwords = body.hotwords.map((word) => String(word || '').trim()).filter(Boolean).slice(0, 500)
       if (Number.isFinite(Number(body?.chunkMinutes))) patch.chunkMinutes = Math.max(1, Math.min(60, Number(body.chunkMinutes)))
       if (typeof body?.diarize === 'boolean') patch.diarize = body.diarize
       if (typeof body?.realtime === 'boolean') patch.realtime = body.realtime
       if (!Object.keys(patch).length) return json(res, 400, { error: '没有可保存的设置' })
       const saved = updateSection('transcribe', patch)
+      await ensureDshAsrReady()
       return json(res, 200, { ...saved, runtime: runtimeInfo() })
     }
   }
@@ -1258,8 +1295,11 @@ async function route(ctx, req, res) {
   }
 
   if (routePath === 'api/models') {
-    const snapshot = () => ({ config: loadModelConfig(), models: listModels(), storage: modelsSummary(), transcribe: runtimeInfo(), translate: publicConfig() })
-    if (method === 'GET') return json(res, 200, snapshot())
+    const snapshot = async () => {
+      await ensureDshAsrReady()
+      return { config: loadModelConfig(), models: listModels(), storage: modelsSummary(), transcribe: runtimeInfo(), translate: publicConfig() }
+    }
+    if (method === 'GET') return json(res, 200, await snapshot())
     if (method === 'PUT') {
       const body = await readJson(req)
       const available = new Set(listModels().filter((model) => model.ready).map((model) => model.name))
@@ -1268,7 +1308,7 @@ async function route(ctx, req, res) {
       if (typeof body?.translateModel === 'string' && available.has(body.translateModel)) patch.translateModel = body.translateModel
       if (!Object.keys(patch).length) return json(res, 400, { error: '没有可用的模型' })
       saveModelConfig(patch)
-      return json(res, 200, snapshot())
+      return json(res, 200, await snapshot())
     }
   }
 
@@ -1430,6 +1470,7 @@ async function route(ctx, req, res) {
       const body = await readJson(req)
       const patch = {}
       if (body?.provider === 'dsh' || body?.provider === 'api' || body?.provider === 'local') patch.provider = body.provider
+      if (typeof body?.dshRoute === 'string') patch.dshRoute = body.dshRoute.trim()
       if (body?.target === 'zh' || body?.target === 'en') patch.target = body.target
       if (typeof body?.autoAfterTranscribe === 'boolean') patch.autoAfterTranscribe = body.autoAfterTranscribe
       if (typeof body?.apiKey === 'string') patch.apiKey = body.apiKey.trim()
@@ -1510,6 +1551,7 @@ async function route(ctx, req, res) {
   // ── 实时字幕（听系统声音）────────────────────────────────────────────
   // 音频在前端采集与切句，这里只接「一句一段」的 WAV：识别 → 翻译 → 攒成会话。
   if (routePath === 'api/live' && method === 'GET') {
+    await ensureDshAsrReady()
     const config = getSection('live') || {}
     const rawHeight = config.height === null || config.height === undefined || config.height === '' || Number(config.height) <= 0
       ? null
@@ -1603,9 +1645,10 @@ async function route(ctx, req, res) {
   }
 
   if (routePath === 'api/live/start' && method === 'POST') {
+    await ensureDshAsrReady()
     const ready = liveReady()
     if (!ready.ready) {
-      return json(res, 400, { error: '还没有填 DeepSeek API key。实时字幕用云端识别，填一个 key 就能用' })
+      return json(res, 400, { error: '当前没有可用的语音识别通道：请先在 DSH 登录账号，或在设置里填写 DeepSeek API key' })
     }
     // 同一时刻只跑一路：两路音频抢同一个覆盖层没有意义，直接把现有会话交回去。
     const existing = publicLiveSession(openLiveSession())
@@ -1642,7 +1685,8 @@ async function route(ctx, req, res) {
     const body = await readJson(req).catch(() => ({}))
     const action = String(body?.action || 'start')
     if (action === 'start') {
-      if (!liveReady().ready) return json(res, 400, { ok: false, error: '还没有填 DeepSeek API key，实时字幕用云端识别' })
+      await ensureDshAsrReady()
+      if (!liveReady().ready) return json(res, 400, { ok: false, error: '当前没有可用的语音识别通道：请先在 DSH 登录账号，或在设置里填写 DeepSeek API key' })
       const existing = openLiveSession()
       const displayMode = String(body?.displayMode || (getSection('live') || {}).displayMode || 'bilingual')
       const session = existing || startLiveSession({ target: String(body?.target || (getSection('translate') || {}).target || 'zh'), displayMode })

@@ -8,6 +8,8 @@ import path from 'node:path'
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'podwave-folders-'))
 process.env.HOME = home
+process.env.USERPROFILE = home
+process.env.PODWAVE_HOME = home
 process.env.PODWAVE_DATA_DIR = path.join(home, '.podwave')
 process.env.PODWAVE_MODELS_NO_PROJECT = '1'
 
@@ -90,6 +92,27 @@ test('host: folders suggestions & preview endpoints detect local directories and
     })).json()
     assert.equal(childPreview.ok, false)
     assert.match(childPreview.error, /重叠/)
+
+    // 4. 小宇宙离线音频缓存统计与清理（不删字幕）
+    const xyzDir = path.join(home, '.podwave', 'xyz-media')
+    const txDir = path.join(home, '.podwave', 'transcripts')
+    fs.mkdirSync(xyzDir, { recursive: true })
+    fs.mkdirSync(txDir, { recursive: true })
+    fs.writeFileSync(path.join(xyzDir, 'ep-test-1.m4a'), Buffer.alloc(2048, 1))
+    fs.writeFileSync(path.join(xyzDir, 'ep-test-2.m4a.part'), Buffer.alloc(1024, 2))
+    fs.writeFileSync(path.join(txDir, 'keep-me.json'), '{"ok":true}')
+
+    const cacheBefore = await (await fetch(`${base}/podwave/api/xyz/cache`)).json()
+    assert.equal(cacheBefore.files, 2)
+    assert.equal(cacheBefore.bytes, 3072)
+
+    const cleared = await (await fetch(`${base}/podwave/api/xyz/cache`, { method: 'DELETE' })).json()
+    assert.equal(cleared.ok, true)
+    assert.equal(cleared.removedFiles, 2)
+    assert.equal(cleared.freedBytes, 3072)
+    assert.equal(cleared.files, 0)
+    assert.equal(cleared.bytes, 0)
+    assert.equal(fs.existsSync(path.join(txDir, 'keep-me.json')), true)
   } finally {
     await new Promise((resolve) => server.close(resolve))
     for (const dispose of effects) {
