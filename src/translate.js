@@ -752,7 +752,14 @@ export async function startTranslation(episodeId, { target = 'zh', provider, for
   if (!pending.length) {
     const existing = transcript.lines.filter((line) => line.translations?.[target]).length
     upsertJob({ key, type: 'translate', episodeId, target, provider: useProvider, status: 'done', finishedAt: Date.now(), progress: { done: existing, total: eligible }, error: null })
-    return getTranslationState(episodeId, target)
+    // 一行都不用翻时要说清楚原因，否则「重新翻译」看起来像按钮坏了。
+    return {
+      ...(await getTranslationState(episodeId, target)),
+      skipped: true,
+      reason: eligible === 0
+        ? '这一集本来就是目标语言，没有需要翻译的行'
+        : '所有行都已有译文，这次没有需要重翻的内容',
+    }
   }
 
   upsertJob({ key, type: 'translate', episodeId, target, provider: useProvider, status: 'running', startedAt: Date.now(), finishedAt: null, progress: { done: 0, total: pending.length }, error: null })

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react'
+import { askConfirm } from '../lib/confirm.js'
 import { fmtTime, fmtDuration, fmtDate } from '../lib/format.js'
 
 const API = '/podwave/api'
@@ -38,7 +39,7 @@ export default function LiveHistoryPanel({ items = [], onRefresh, onFlash }) {
   }, [items, activeId])
 
   const removeItem = async (id) => {
-    if (!window.confirm('删除这条实时字幕记录？会同时删除对应的 JSON / SRT / MD 文件。')) return
+    if (!(await askConfirm({ title: '删除记录', message: '删除这条实时字幕记录？会同时删除对应的 JSON / SRT / MD 文件。', confirmLabel: '删除' }))) return
     try {
       const res = await fetch(`${API}/live/history/${encodeURIComponent(id)}`, { method: 'DELETE' })
       if (!res.ok) throw new Error('删除失败')

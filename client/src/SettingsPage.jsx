@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { askConfirm } from './lib/confirm.js'
 import { useThemeControl } from './lib/theme.js'
 import css from './styles.prefixed.css'
 import { CLIENT_VERSION } from './lib/version.js'
@@ -616,7 +617,7 @@ export default function SettingsPage() {
 
   const cleanupImports = async () => {
     if (!importConfig.orphans) return
-    if (!window.confirm(`清理 ${importConfig.orphans} 个未引用的导入副本？不会影响源文件。`)) return
+    if (!(await askConfirm({ title: '清理导入副本', message: `清理 ${importConfig.orphans} 个未引用的导入副本？不会影响源文件。`, confirmLabel: '清理' }))) return
     setSaving('imports')
     try {
       const data = await sendJSON(`${API}/imports/orphans`, 'DELETE', {})

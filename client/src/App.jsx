@@ -4,6 +4,8 @@ import Cover from './components/Cover.jsx'
 import AddFolderModal from './components/AddFolderModal.jsx'
 import TranscriptPanel from './components/TranscriptPanel.jsx'
 import LiveCaptionOverlay from './components/LiveCaptionOverlay.jsx'
+import ConfirmHost from './components/ConfirmHost.jsx'
+import { askConfirm } from './lib/confirm.js'
 import { listInputDevices, pickCaptureDevice, startLiveCapture } from './lib/audioCapture.js'
 import PopMenu, { MenuAction } from './components/PopMenu.jsx'
 import XyzPanel from './components/XyzPanel.jsx'
@@ -1052,7 +1054,7 @@ export default function App() {
         '',
         cloud ? '走云端转写，会重新计费一次。' : '走本地模型，不联网、不花钱，但会占 CPU/GPU。',
       ].join('\n')
-      if (!window.confirm(ask)) return
+      if (!(await askConfirm({ title: '重新转写', message: ask, confirmLabel: '重新转写' }))) return
     }
     try {
       const res = await sendJSON(`${API}/episodes/${episode.id}/transcribe`, 'POST', redo ? { force: true } : {})
@@ -1198,12 +1200,14 @@ export default function App() {
     const id = currentRef.current?.id
     const target = trTarget
     if (!id || !target) return
-    if (trJob.status === 'running' || trJob.status === 'queued') return
+    if (!force && (trJob.status === 'running' || trJob.status === 'queued')) return
     setTrJob({ status: 'running' })
     try {
       const res = await sendJSON(`${API}/episodes/${id}/translate`, 'POST', { target, force })
       setTrJob(res)
-      if (res.status === 'done') {
+      if (res.skipped) {
+        flash(res.reason || '这一集不需要翻译')
+      } else if (res.status === 'done') {
         await refreshTranscript()
         flash(force ? '重新翻译完成' : '翻译完成')
       }
@@ -1215,9 +1219,14 @@ export default function App() {
   const startTranslate = useCallback(() => runTranslate(false), [runTranslate])
 
   // 整篇重翻：会覆盖现有译文，先问一句（可能计费）。
-  const retranslateAll = useCallback(() => {
+  const retranslateAll = useCallback(async () => {
     const label = trTarget === 'en' ? 'English' : '中文'
-    if (!window.confirm(`重新翻译整篇？\n\n现有的 ${label} 译文会被全部覆盖重翻一遍，按整篇计费。\n（只想改某一行，就点那一行的 ✎，里面有「重翻」。）`)) return
+    const ok = await askConfirm({
+      title: '重新翻译整篇',
+      message: `现有的 ${label} 译文会被全部覆盖重翻一遍，按整篇计费。\n只想改某一行的话，点那一行的 ✎，里面有「重翻」。`,
+      confirmLabel: '覆盖重翻',
+    })
+    if (!ok) return
     runTranslate(true)
   }, [runTranslate, trTarget])
 
@@ -1262,7 +1271,7 @@ export default function App() {
 
   const removeEpisodes = async (ids) => {
     if (!ids.length) return
-    if (!window.confirm(`从播放器移除 ${ids.length} 集？只删索引，不会动源文件。`)) return
+    if (!(await askConfirm({ title: '移除单集', message: `从播放器移除 ${ids.length} 集？只删索引，不会动源文件。`, confirmLabel: '移除' }))) return
     for (const id of ids) {
       try {
         await fetch(`${API}/episodes/${id}`, { method: 'DELETE' })
@@ -1767,7 +1776,7 @@ export default function App() {
   }
 
   const removeFolder = async (folderPath, opts = {}) => {
-    if (!opts?.skipConfirm && !window.confirm(`从媒体库移除这个文件夹？\n${folderPath}\n\n不会删除你的文件。`)) return
+    if (!opts?.skipConfirm && !(await askConfirm({ title: '移除文件夹', message: `从媒体库移除这个文件夹？\n${folderPath}\n\n不会删除你的文件。`, confirmLabel: '移除' }))) return
     try {
       await sendJSON(`${API}/folders`, 'DELETE', { path: folderPath })
       setFolderView((prev) => (prev === folderPath ? '' : prev))
@@ -2540,6 +2549,8 @@ export default function App() {
           onClose={() => finishLive(false)}
         />
       ) : null}
+
+      <ConfirmHost />
 
       <audio
         ref={audioRef}
