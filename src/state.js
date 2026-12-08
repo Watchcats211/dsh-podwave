@@ -19,6 +19,7 @@ const DEFAULT_STATE = {
   folderNames: {},
   folderTags: [],
   folderTagMap: {},
+  folderColors: {},
   progress: {},
   favorites: [],
   hidden: [],
@@ -67,6 +68,17 @@ function sanitizeFolderTagMap(raw, validFolders, validTagIds) {
   return cleaned
 }
 
+function sanitizeFolderColors(raw, validFolders) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const cleaned = {}
+  for (const [folder, color] of Object.entries(raw)) {
+    if (!validFolders.has(folder)) continue
+    if (typeof color !== 'string' || !VALID_TAG_COLORS.has(color)) continue
+    cleaned[folder] = color
+  }
+  return cleaned
+}
+
 export async function initState() {
   await fsp.mkdir(DATA_DIR, { recursive: true })
   await fsp.mkdir(COVERS_DIR, { recursive: true })
@@ -84,6 +96,7 @@ export async function initState() {
       folderNames: sanitizeFolderNames(parsed.folderNames),
       folderTags,
       folderTagMap: sanitizeFolderTagMap(parsed.folderTagMap, validFolders, validTagIds),
+      folderColors: sanitizeFolderColors(parsed.folderColors, validFolders),
       settings: { ...DEFAULT_STATE.settings, ...(parsed.settings || {}) },
     }
   } catch {
@@ -156,6 +169,11 @@ export function removeFolderState(folder) {
     const nextMap = { ...state.folderTagMap }
     delete nextMap[folder]
     state.folderTagMap = nextMap
+  }
+  if (state.folderColors && Object.prototype.hasOwnProperty.call(state.folderColors, folder)) {
+    const nextColors = { ...state.folderColors }
+    delete nextColors[folder]
+    state.folderColors = nextColors
   }
   scheduleSave()
 }
@@ -251,6 +269,24 @@ export function setFolderTagState(folder, tagId) {
   }
   nextMap[folder] = cleaned
   state.folderTagMap = nextMap
+  scheduleSave()
+  return cleaned
+}
+
+export function setFolderColorState(folder, color) {
+  const cleaned = typeof color === 'string' ? color.trim() : ''
+  const nextColors = { ...(state.folderColors || {}) }
+  if (!cleaned) {
+    delete nextColors[folder]
+    state.folderColors = nextColors
+    scheduleSave()
+    return ''
+  }
+  if (!VALID_TAG_COLORS.has(cleaned)) {
+    throw new Error('不支持的标签颜色')
+  }
+  nextColors[folder] = cleaned
+  state.folderColors = nextColors
   scheduleSave()
   return cleaned
 }

@@ -46,6 +46,16 @@ test('App.jsx removes legacy TranslateSettingsDialog, guards realtime auto-trans
   assert.match(src, /groupEpisodes/, 'App.jsx 应按类型分组排布全部单集')
   assert.match(src, /tagFilter/, 'App.jsx 应提供按标签筛选全部单集')
   assert.match(src, /有译文/, '筛选栏应提供「有译文」快捷筛选')
+  assert.match(src, /folderColors/, 'App.jsx 应维护独立文件夹竖条色标 folderColors')
+  assert.match(src, /slot-bar/, 'App.jsx 应使用竖条色标替代原小圆点')
+  assert.match(src, /folder-meta-popover/, 'App.jsx 应提供文件夹色标与工作区快捷设置面板')
+  assert.match(src, /workspaceView/, 'App.jsx 应支持逻辑工作区视图 workspaceView')
+  assert.match(src, /workspace-bar/, 'App.jsx 应渲染工作区总览工具栏 workspace-bar')
+  assert.match(src, /工作区/, 'App.jsx 应展示逻辑工作区入口与引导')
+  assert.match(src, /filterEpisodesByColor/, 'App.jsx 应接入按色标筛选单集')
+  assert.match(src, /colorFilter/, 'App.jsx 应维护 colorFilter 状态')
+  assert.match(src, /changeFolderColor/, 'App.jsx 应实现 changeFolderColor')
+  assert.match(src, /assignFolderWorkspace/, 'App.jsx 应实现 assignFolderWorkspace')
 })
 
 test('Player bar toggles transcript panel directly without duplicate floating caption menu', () => {

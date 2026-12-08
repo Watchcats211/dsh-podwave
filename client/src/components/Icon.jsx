@@ -158,6 +158,15 @@ export default function Icon({ name, size = 18 }) {
           <circle cx="7.5" cy="7.5" r="1.2" fill="currentColor" stroke="none" />
         </svg>
       )
+    case 'workspace':
+      return (
+        <svg {...common}>
+          <rect x="3.5" y="4" width="7" height="7" rx="1.5" />
+          <rect x="13.5" y="4" width="7" height="7" rx="1.5" />
+          <rect x="3.5" y="13.5" width="7" height="6.5" rx="1.5" />
+          <rect x="13.5" y="13.5" width="7" height="6.5" rx="1.5" />
+        </svg>
+      )
     case 'translate':
       return (
         <svg {...common}>

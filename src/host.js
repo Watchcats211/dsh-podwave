@@ -20,6 +20,7 @@ import {
   removeFolderState,
   removeProgressFor,
   reorderFoldersState,
+  setFolderColorState,
   setFolderNameState,
   setFolderTagState,
   setProgress,
@@ -696,6 +697,7 @@ async function route(ctx, req, res) {
       folderNames: state.folderNames || {},
       folderTags: state.folderTags || [],
       folderTagMap: state.folderTagMap || {},
+      folderColors: state.folderColors || {},
       settings: state.settings,
     })
   }
@@ -732,6 +734,7 @@ async function route(ctx, req, res) {
       folderNames: state.folderNames || {},
       folderTags: state.folderTags || [],
       folderTagMap: state.folderTagMap || {},
+      folderColors: state.folderColors || {},
       progress: state.progress,
       scan: getScanState(),
     })
@@ -1064,6 +1067,7 @@ async function route(ctx, req, res) {
         folderNames: state.folderNames || {},
         folderTags: state.folderTags || [],
         folderTagMap: state.folderTagMap || {},
+        folderColors: state.folderColors || {},
       })
     }
     if (method === 'PATCH') {
@@ -1074,7 +1078,8 @@ async function route(ctx, req, res) {
       if (!folders.includes(target)) return json(res, 404, { error: '文件夹不在列表中' })
       const hasName = typeof body?.name === 'string'
       const hasTagId = Boolean(body && Object.prototype.hasOwnProperty.call(body, 'tagId'))
-      if (!hasName && !hasTagId) return json(res, 400, { error: '没有可更新的文件夹属性' })
+      const hasColor = Boolean(body && Object.prototype.hasOwnProperty.call(body, 'color'))
+      if (!hasName && !hasTagId && !hasColor) return json(res, 400, { error: '没有可更新的文件夹属性' })
       let tagId = getState().folderTagMap?.[target] || ''
       if (hasTagId) {
         if (body.tagId !== null && body.tagId !== undefined && typeof body.tagId !== 'string') {
@@ -1086,14 +1091,27 @@ async function route(ctx, req, res) {
           return json(res, 404, { error: error.message })
         }
       }
+      let color = getState().folderColors?.[target] || ''
+      if (hasColor) {
+        if (body.color !== null && body.color !== undefined && typeof body.color !== 'string') {
+          return json(res, 400, { error: '颜色参数格式不对' })
+        }
+        try {
+          color = setFolderColorState(target, body.color || '')
+        } catch (error) {
+          return json(res, 400, { error: error.message })
+        }
+      }
       const name = hasName ? setFolderNameState(target, body.name) : (getState().folderNames?.[target] || '')
       const state = getState()
       return json(res, 200, {
         path: target,
         name,
         tagId,
+        color,
         folderNames: state.folderNames || {},
         folderTagMap: state.folderTagMap || {},
+        folderColors: state.folderColors || {},
       })
     }
     if (method === 'DELETE') {
@@ -1116,6 +1134,7 @@ async function route(ctx, req, res) {
         folderNames: state.folderNames || {},
         folderTags: state.folderTags || [],
         folderTagMap: state.folderTagMap || {},
+        folderColors: state.folderColors || {},
       })
     }
     return json(res, 405, { error: '不支持的方法' })
@@ -1158,6 +1177,7 @@ async function route(ctx, req, res) {
       folderNames: state.folderNames || {},
       folderTags: state.folderTags || [],
       folderTagMap: state.folderTagMap || {},
+      folderColors: state.folderColors || {},
     })
   }
 

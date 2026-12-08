@@ -17,7 +17,9 @@ const {
   TAG_COLORS,
   EPISODE_GROUP_MODES,
   computeFolderMove,
+  filterEpisodesByColor,
   filterEpisodesByTag,
+  getTagColorLabel,
   groupEpisodes,
   groupFoldersByTag,
 } = await import('../client/src/lib/folderLayout.js')
@@ -198,18 +200,43 @@ test('folder tags CRUD, folder drag order persistence, and state.json reload', a
     assert.deepEqual(epBody.folders, [realC, realA, realB])
     assert.equal(epBody.folderTagMap[realC], tag1.id)
 
-    // 4. PATCH /api/folders 可同时/分别改显示别名与 tagId
+    // 4. PATCH /api/folders 可同时/分别改显示别名、tagId 与独立色标 color
     const patchFolderRes = await fetch(`${base}/podwave/api/folders`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ path: realA, name: '科技主站', tagId: tag2.id }),
+      body: JSON.stringify({ path: realA, name: '科技主站', tagId: tag2.id, color: 'coral' }),
     })
     assert.equal(patchFolderRes.status, 200)
     const patchFolderBody = await patchFolderRes.json()
     assert.equal(patchFolderBody.name, '科技主站')
     assert.equal(patchFolderBody.tagId, tag2.id)
+    assert.equal(patchFolderBody.color, 'coral')
     assert.equal(patchFolderBody.folderNames[realA], '科技主站')
     assert.equal(patchFolderBody.folderTagMap[realA], tag2.id)
+    assert.equal(patchFolderBody.folderColors[realA], 'coral')
+
+    // 无效颜色返回 400
+    const badFolderColorRes = await fetch(`${base}/podwave/api/folders`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: realA, color: 'neon' }),
+    })
+    assert.equal(badFolderColorRes.status, 400)
+
+    // PUT /api/folders/order、GET /api/state 与 GET /api/episodes 均保留 folderColors
+    const orderRes2 = await fetch(`${base}/podwave/api/folders/order`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ folders: [realC, realA, realB] }),
+    })
+    assert.equal(orderRes2.status, 200)
+    assert.equal((await orderRes2.json()).folderColors[realA], 'coral')
+
+    const stateBody2 = await (await fetch(`${base}/podwave/api/state`)).json()
+    assert.equal(stateBody2.folderColors[realA], 'coral')
+
+    const epBody2 = await (await fetch(`${base}/podwave/api/episodes`)).json()
+    assert.equal(epBody2.folderColors[realA], 'coral')
 
     // 5. flushState + initState 落盘后重读验证持久化
     await stateMod.flushState()
@@ -219,8 +246,29 @@ test('folder tags CRUD, folder drag order persistence, and state.json reload', a
     assert.equal(reloaded.folderTags.find((t) => t.id === tag1.id)?.color, 'purple')
     assert.equal(reloaded.folderTagMap[realC], tag1.id)
     assert.equal(reloaded.folderTagMap[realA], tag2.id)
+    assert.equal(reloaded.folderColors[realA], 'coral')
 
-    // 6. 删除标签：文件夹回到未分类，目录本身不移除
+    // 清空文件夹颜色（恢复默认绿）
+    const clearColorRes = await fetch(`${base}/podwave/api/folders`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: realA, color: '' }),
+    })
+    assert.equal(clearColorRes.status, 200)
+    const clearColorBody = await clearColorRes.json()
+    assert.equal(clearColorBody.color, '')
+    assert.equal(clearColorBody.folderColors[realA], undefined)
+
+    // 再设颜色以便验证删除文件夹时清理 folderColors
+    const reColorRes = await fetch(`${base}/podwave/api/folders`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: realA, color: 'blue' }),
+    })
+    assert.equal(reColorRes.status, 200)
+    assert.equal((await reColorRes.json()).folderColors[realA], 'blue')
+
+    // 6. 删除工作区标签：文件夹回到未归类，目录本身与文件夹色标不移除
     const delTagRes = await fetch(`${base}/podwave/api/folder-tags/${encodeURIComponent(tag1.id)}`, {
       method: 'DELETE',
     })
@@ -229,9 +277,9 @@ test('folder tags CRUD, folder drag order persistence, and state.json reload', a
     assert.equal(delTagBody.folderTags.length, 1)
     assert.equal(delTagBody.folderTagMap[realC], undefined)
     assert.equal(delTagBody.folderTagMap[realA], tag2.id)
-    assert.equal(stateMod.getState().folders.includes(realC), true, '删标签不能把文件夹删掉')
+    assert.equal(stateMod.getState().folders.includes(realC), true, '删工作区不能把文件夹删掉')
 
-    // 7. 移除文件夹：一并清理 folderTagMap
+    // 7. 移除文件夹：一并清理 folderTagMap 与 folderColors
     const delFolderRes = await fetch(`${base}/podwave/api/folders`, {
       method: 'DELETE',
       headers: { 'content-type': 'application/json' },
@@ -240,6 +288,7 @@ test('folder tags CRUD, folder drag order persistence, and state.json reload', a
     assert.equal(delFolderRes.status, 200)
     const delFolderBody = await delFolderRes.json()
     assert.equal(delFolderBody.folderTagMap[realA], undefined)
+    assert.equal(delFolderBody.folderColors[realA], undefined)
   } finally {
     server.closeAllConnections?.()
     await new Promise((resolve) => server.close(resolve))
@@ -254,7 +303,7 @@ test('folder tags CRUD, folder drag order persistence, and state.json reload', a
   }
 })
 
-test('filterEpisodesByTag and groupEpisodes support tag filtering and type-based arrangement', () => {
+test('filterEpisodesByTag, filterEpisodesByColor, and groupEpisodes support workspace/color filtering and arrangement', () => {
   const tags = [
     { id: 't1', name: '英语', color: 'coral' },
     { id: 't2', name: '科技', color: 'blue' },
@@ -262,6 +311,7 @@ test('filterEpisodesByTag and groupEpisodes support tag filtering and type-based
   const folders = ['/f1', '/f2', '/f3']
   const folderNames = { '/f1': 'BBC 精听' }
   const folderTagMap = { '/f1': 't1', '/f2': 't2', '/f-orphan': 'deleted' }
+  const folderColors = { '/f1': 'coral', '/f2': 'blue' }
   const episodes = [
     { id: 'e1', root: '/f1', hasTranscript: true, hasTranslation: true },
     { id: 'e2', root: '/f2', hasTranscript: true, hasTranslation: false },
@@ -269,17 +319,37 @@ test('filterEpisodesByTag and groupEpisodes support tag filtering and type-based
     { id: 'e4', root: null, hasTranscript: true, partialTranscript: true, hasTranslation: false },
   ]
 
-  assert.equal(EPISODE_GROUP_MODES.length, 4)
+  assert.equal(EPISODE_GROUP_MODES.length, 5)
+  assert.equal(getTagColorLabel('coral'), '朱红')
+  assert.equal(getTagColorLabel(''), '默认绿')
   assert.deepEqual(filterEpisodesByTag(episodes, '', tags, folderTagMap).map((e) => e.id), ['e1', 'e2', 'e3', 'e4'])
   assert.deepEqual(filterEpisodesByTag(episodes, 't1', tags, folderTagMap).map((e) => e.id), ['e1'])
   assert.deepEqual(filterEpisodesByTag(episodes, '__ungrouped__', tags, folderTagMap).map((e) => e.id), ['e3', 'e4'])
   assert.deepEqual(filterEpisodesByTag(episodes, 'deleted', tags, folderTagMap).map((e) => e.id), [])
 
-  const byTag = groupEpisodes(episodes, { groupBy: 'tag', folders, folderTags: tags, folderTagMap, folderNames })
-  assert.deepEqual(byTag.map((g) => [g.label, g.color, g.items.map((i) => i.id)]), [
+  assert.deepEqual(filterEpisodesByColor(episodes, '', folderColors).map((e) => e.id), ['e1', 'e2', 'e3', 'e4'])
+  assert.deepEqual(filterEpisodesByColor(episodes, 'coral', folderColors).map((e) => e.id), ['e1'])
+  assert.deepEqual(filterEpisodesByColor(episodes, '__default__', folderColors).map((e) => e.id), ['e3', 'e4'])
+
+  const byWorkspace = groupEpisodes(episodes, { groupBy: 'workspace', folders, folderTags: tags, folderTagMap, folderNames })
+  assert.deepEqual(byWorkspace.map((g) => [g.label, g.color, g.items.map((i) => i.id)]), [
     ['英语', 'coral', ['e1']],
     ['科技', 'blue', ['e2']],
-    ['未分类', '', ['e3', 'e4']],
+    ['未归类', '', ['e3', 'e4']],
+  ])
+  // 旧配置 'tag' 向后兼容映射到工作区排布
+  const byLegacyTag = groupEpisodes(episodes, { groupBy: 'tag', folders, folderTags: tags, folderTagMap, folderNames })
+  assert.deepEqual(byLegacyTag.map((g) => [g.label, g.items.map((i) => i.id)]), [
+    ['英语', ['e1']],
+    ['科技', ['e2']],
+    ['未归类', ['e3', 'e4']],
+  ])
+
+  const byColor = groupEpisodes(episodes, { groupBy: 'color', folders, folderColors })
+  assert.deepEqual(byColor.map((g) => [g.label, g.color, g.items.map((i) => i.id)]), [
+    ['朱红', 'coral', ['e1']],
+    ['钴蓝', 'blue', ['e2']],
+    ['默认绿', '', ['e3', 'e4']],
   ])
 
   const byFolder = groupEpisodes(episodes, {
@@ -287,14 +357,15 @@ test('filterEpisodesByTag and groupEpisodes support tag filtering and type-based
     folders,
     folderTags: tags,
     folderTagMap,
+    folderColors,
     folderNames,
     fallbackFolderLabel: (f) => f.slice(1),
   })
-  assert.deepEqual(byFolder.map((g) => [g.label, g.items.map((i) => i.id)]), [
-    ['BBC 精听', ['e1']],
-    ['f2', ['e2']],
-    ['f3', ['e3']],
-    ['其他来源', ['e4']],
+  assert.deepEqual(byFolder.map((g) => [g.label, g.color, g.items.map((i) => i.id)]), [
+    ['BBC 精听', 'coral', ['e1']],
+    ['f2', 'blue', ['e2']],
+    ['f3', '', ['e3']],
+    ['其他来源', '', ['e4']],
   ])
 
   const byTx = groupEpisodes(episodes, { groupBy: 'transcript' })

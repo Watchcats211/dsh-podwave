@@ -13,7 +13,7 @@ import LiveHistoryPanel from './components/LiveHistoryPanel.jsx'
 import { useThemeControl } from './lib/theme.js'
 import { fmtTime, fmtDuration, fmtDate, initialOf, shortPath } from './lib/format.js'
 import { childDirs as buildChildDirs, crumbsFor, itemsUnderDir } from './lib/tree.js'
-import { TAG_COLORS, EPISODE_GROUP_MODES, computeFolderMove, filterEpisodesByTag, groupEpisodes, groupFoldersByTag } from './lib/folderLayout.js'
+import { TAG_COLORS, EPISODE_GROUP_MODES, computeFolderMove, filterEpisodesByColor, filterEpisodesByTag, getTagColorLabel, groupEpisodes, groupFoldersByTag } from './lib/folderLayout.js'
 import { jobLabel } from './lib/jobLabel.js'
 import { stripHtml } from './lib/speaker.js'
 
@@ -142,10 +142,13 @@ export default function App() {
   const prevDoneTxRef = useRef(null)
   const [folderTags, setFolderTags] = useState([])
   const [folderTagMap, setFolderTagMap] = useState({})
+  const [folderColors, setFolderColors] = useState({})
+  const [folderMenuPath, setFolderMenuPath] = useState('')
   const [collapsedTags, setCollapsedTags] = useState({})
   const [creatingTag, setCreatingTag] = useState(false)
   const [newTagName, setNewTagName] = useState('')
   const [newTagColor, setNewTagColor] = useState('coral')
+  const [pendingWorkspaceFolder, setPendingWorkspaceFolder] = useState('')
   const [editingTagId, setEditingTagId] = useState('')
   const [tagDraft, setTagDraft] = useState('')
   const tagRenameSettledRef = useRef(false)
@@ -167,14 +170,17 @@ export default function App() {
   const [sort, setSort] = useState('recent')
   const [view, setView] = useState('all')
   const [folderView, setFolderView] = useState('')
+  const [workspaceView, setWorkspaceView] = useState('')
   // folderView 是「添加进来的根文件夹」，subDir 是点进去的子目录（绝对路径）。
   const [subDir, setSubDir] = useState('')
   const [filter, setFilter] = useState('all')
   const [tagFilter, setTagFilter] = useState('')
+  const [colorFilter, setColorFilter] = useState('')
   const [groupBy, setGroupBy] = useState(() => {
     try {
       const saved = window.localStorage.getItem('podwave:groupBy')
-      return EPISODE_GROUP_MODES.some((mode) => mode.id === saved) ? saved : 'none'
+      const normalized = saved === 'tag' ? 'workspace' : saved
+      return EPISODE_GROUP_MODES.some((mode) => mode.id === normalized) ? normalized : 'none'
     } catch {
       return 'none'
     }
@@ -843,6 +849,7 @@ export default function App() {
     setFolderNames(data.folderNames || {})
     setFolderTags(data.folderTags || [])
     setFolderTagMap(data.folderTagMap || {})
+    setFolderColors(data.folderColors || {})
     setProgress(data.progress || {})
     setScan(data.scan || { running: false })
     return data
@@ -861,6 +868,7 @@ export default function App() {
         setFolderNames(state.folderNames || {})
         setFolderTags(state.folderTags || [])
         setFolderTagMap(state.folderTagMap || {})
+        setFolderColors(state.folderColors || {})
         const live = await getJSON(`${API}/live/lines?since=0`).catch(() => null)
         if (!cancelled && (live?.alive || live?.windowOpen || live?.running)) {
           setLiveTapMode(Boolean(live?.running))
@@ -1394,6 +1402,26 @@ export default function App() {
     [dirItems, folderView, currentRel],
   )
 
+  const activeWorkspace = useMemo(
+    () => (workspaceView ? folderTags.find((tag) => tag.id === workspaceView) || null : null),
+    [workspaceView, folderTags],
+  )
+  const activeWorkspaceFolders = useMemo(
+    () => (activeWorkspace ? folders.filter((folder) => folderTagMap[folder] === activeWorkspace.id) : []),
+    [activeWorkspace, folders, folderTagMap],
+  )
+  const activeWorkspaceFolderSet = useMemo(() => new Set(activeWorkspaceFolders), [activeWorkspaceFolders])
+  const usedFolderColors = useMemo(() => {
+    const scopeFolders = activeWorkspace ? activeWorkspaceFolders : folders
+    const used = new Set(scopeFolders.map((folder) => folderColors[folder]).filter(Boolean))
+    return TAG_COLORS.filter((c) => used.has(c.id))
+  }, [activeWorkspace, activeWorkspaceFolders, folders, folderColors])
+  const availableGroupModes = useMemo(
+    () => (workspaceView ? EPISODE_GROUP_MODES.filter((mode) => mode.id !== 'workspace') : EPISODE_GROUP_MODES),
+    [workspaceView],
+  )
+  const effectiveGroupBy = availableGroupModes.some((mode) => mode.id === groupBy) ? groupBy : 'none'
+
   const changeGroupBy = useCallback((next) => {
     setGroupBy(next)
     setCollapsedEpGroups({})
@@ -1406,12 +1434,14 @@ export default function App() {
 
   const visible = useMemo(() => {
     const text = query.trim().toLowerCase()
-    const base = ordered.filter((item) => {
-      // 选中某个文件夹时只看这个文件夹里的内容（小宇宙等远端条目不归任何本地文件夹）。
+    let result = ordered.filter((item) => {
+      // 选中某个文件夹时只看这个文件夹里的内容；选中工作区时只看工作区里归类的文件夹内容。
       if (folderView && item.root !== folderView) return false
       if (folderView) {
         // 只看当前这一层：子目录里的内容要点进去才出现，避免所有目录的音频混在一起。
         if ((item.rel || '') !== currentRel) return false
+      } else if (workspaceView) {
+        if (!item.root || !activeWorkspaceFolderSet.has(item.root)) return false
       }
       if (text && !`${item.title} ${item.artist} ${item.album}`.toLowerCase().includes(text)) return false
       const saved = progress[item.id]
@@ -1426,17 +1456,54 @@ export default function App() {
       if (filter === 'favorites') return Boolean(item.favorite)
       return true
     })
-    if (!folderView && tagFilter) {
-      return filterEpisodesByTag(base, tagFilter, folderTags, folderTagMap)
+    if (!folderView && !workspaceView && tagFilter) {
+      result = filterEpisodesByTag(result, tagFilter, folderTags, folderTagMap)
     }
-    return base
-  }, [ordered, query, view, filter, progress, folderView, currentRel, tagFilter, folderTags, folderTagMap])
+    if (!folderView && colorFilter) {
+      result = filterEpisodesByColor(result, colorFilter, folderColors)
+    }
+    return result
+  }, [
+    ordered,
+    query,
+    view,
+    filter,
+    progress,
+    folderView,
+    workspaceView,
+    activeWorkspaceFolderSet,
+    currentRel,
+    tagFilter,
+    colorFilter,
+    folderTags,
+    folderTagMap,
+    folderColors,
+  ])
 
   const episodeGroups = useMemo(
-    () => (!folderView && groupBy !== 'none'
-      ? groupEpisodes(visible, { groupBy, folders, folderTags, folderTagMap, folderNames, fallbackFolderLabel: shortPath })
+    () => (!folderView && effectiveGroupBy !== 'none'
+      ? groupEpisodes(visible, {
+        groupBy: effectiveGroupBy,
+        folders: activeWorkspace ? activeWorkspaceFolders : folders,
+        folderTags,
+        folderTagMap,
+        folderColors,
+        folderNames,
+        fallbackFolderLabel: shortPath,
+      })
       : []),
-    [folderView, groupBy, visible, folders, folderTags, folderTagMap, folderNames],
+    [
+      folderView,
+      effectiveGroupBy,
+      visible,
+      activeWorkspace,
+      activeWorkspaceFolders,
+      folders,
+      folderTags,
+      folderTagMap,
+      folderColors,
+      folderNames,
+    ],
   )
 
   const unTranscribed = useMemo(() => visible.filter((item) => !item.hasTranscript || item.partialTranscript), [visible])
@@ -1466,23 +1533,29 @@ export default function App() {
 
   const viewTitle = folderView
     ? crumbs.length > 1 ? crumbs[crumbs.length - 1].label : folderLabel(folderView)
-    : view === 'inprogress'
-      ? '继续收听'
-      : view === 'finished'
-        ? '已播完'
-        : view === 'xyz'
-          ? '小宇宙'
-          : view === 'live'
-            ? '实时记录'
-            : '全部单集'
+    : activeWorkspace
+      ? activeWorkspace.name
+      : view === 'inprogress'
+        ? '继续收听'
+        : view === 'finished'
+          ? '已播完'
+          : view === 'xyz'
+            ? '小宇宙'
+            : view === 'live'
+              ? '实时记录'
+              : '全部单集'
 
   const activeTranscribeIds = useMemo(
     () => new Set(activeJobs.filter((job) => job.type === 'transcribe').map((job) => job.episodeId)),
     [activeJobs],
   )
   const folderScopeItems = useMemo(
-    () => (folderView ? itemsUnderDir(dirItems, currentRel) : []),
-    [folderView, dirItems, currentRel],
+    () => (folderView
+      ? itemsUnderDir(dirItems, currentRel)
+      : activeWorkspace
+        ? items.filter((item) => item.root && activeWorkspaceFolderSet.has(item.root))
+        : []),
+    [folderView, dirItems, currentRel, activeWorkspace, items, activeWorkspaceFolderSet],
   )
   const folderActiveItems = useMemo(
     () => folderScopeItems.filter((item) => activeTranscribeIds.has(item.id)),
@@ -1511,7 +1584,9 @@ export default function App() {
         ? '正在扫描文件夹…'
         : folderView
           ? `${visible.length} 集${childDirs.length ? ` · ${childDirs.length} 个子文件夹` : ''} · 只看这一层`
-          : `${visible.length} 集 · 共 ${totalHours} 小时 · ${folders.length} 个文件夹`
+          : activeWorkspace
+            ? `${visible.length} 集 · ${activeWorkspaceFolders.length} 个文件夹 · 逻辑工作区（不改变本地路径）`
+            : `${visible.length} 集 · 共 ${totalHours} 小时 · ${folders.length} 个文件夹`
 
   const currentIndex = useMemo(() => {
     if (!current) return -1
@@ -1957,10 +2032,12 @@ export default function App() {
     try {
       const res = await sendJSON(`${API}/folders`, 'DELETE', { path: folderPath })
       setFolderView((prev) => (prev === folderPath ? '' : prev))
+      setFolderMenuPath((prev) => (prev === folderPath ? '' : prev))
       if (editingFolder === folderPath) cancelRenameFolder()
       if (res?.folderNames) setFolderNames(res.folderNames)
       if (res?.folderTags) setFolderTags(res.folderTags)
       if (res?.folderTagMap) setFolderTagMap(res.folderTagMap)
+      if (res?.folderColors) setFolderColors(res.folderColors)
       await loadLibrary()
       flash('已移除文件夹')
     } catch (err) {
@@ -1968,16 +2045,68 @@ export default function App() {
     }
   }
 
+  useEffect(() => {
+    if (!folderMenuPath) return undefined
+    const onPointerDown = (event) => {
+      if (event.target?.closest?.('.folder-meta-popover, .slot-bar, .folder-tag-btn')) return
+      setFolderMenuPath('')
+    }
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') setFolderMenuPath('')
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [folderMenuPath])
+
   const folderLayout = useMemo(
     () => groupFoldersByTag(folders, folderTags, folderTagMap),
     [folders, folderTags, folderTagMap],
   )
 
+  const changeFolderColor = useCallback(async (folder, color) => {
+    setFolderColors((prev) => {
+      const next = { ...prev }
+      if (color) next[folder] = color
+      else delete next[folder]
+      return next
+    })
+    try {
+      const res = await sendJSON(`${API}/folders`, 'PATCH', { path: folder, color })
+      if (res?.folderColors) setFolderColors(res.folderColors)
+    } catch (err) {
+      await loadLibrary().catch(() => {})
+      setError(err.message)
+    }
+  }, [loadLibrary])
+
+  const assignFolderWorkspace = useCallback(async (folder, tagId) => {
+    setFolderTagMap((prev) => {
+      const next = { ...prev }
+      if (tagId) next[folder] = tagId
+      else delete next[folder]
+      return next
+    })
+    if (tagId) {
+      setCollapsedTags((prev) => (prev[tagId] ? { ...prev, [tagId]: false } : prev))
+    }
+    try {
+      const res = await sendJSON(`${API}/folders`, 'PATCH', { path: folder, tagId })
+      if (res?.folderTagMap) setFolderTagMap(res.folderTagMap)
+    } catch (err) {
+      await loadLibrary().catch(() => {})
+      setError(err.message)
+    }
+  }, [loadLibrary])
+
   const createTag = useCallback(async (event) => {
     event?.preventDefault?.()
     const name = newTagName.trim().slice(0, 40)
     if (!name) {
-      flash('请输入标签名称')
+      flash('请输入工作区名称')
       return
     }
     try {
@@ -1988,11 +2117,18 @@ export default function App() {
       setCreatingTag(false)
       const idx = TAG_COLORS.findIndex((c) => c.id === newTagColor)
       setNewTagColor(TAG_COLORS[(idx + 1) % TAG_COLORS.length].id)
-      flash(`已创建标签「${name}」`)
+      const targetFolder = pendingWorkspaceFolder
+      setPendingWorkspaceFolder('')
+      if (targetFolder && res.tag?.id) {
+        await assignFolderWorkspace(targetFolder, res.tag.id)
+        flash(`已创建工作区「${name}」并归入文件夹`)
+      } else {
+        flash(`已创建工作区「${name}」`)
+      }
     } catch (err) {
       setError(err.message)
     }
-  }, [newTagName, newTagColor, flash])
+  }, [newTagName, newTagColor, pendingWorkspaceFolder, assignFolderWorkspace, flash])
 
   const startRenameTag = useCallback((tag) => {
     tagRenameSettledRef.current = false
@@ -2018,7 +2154,7 @@ export default function App() {
       const res = await sendJSON(`${API}/folder-tags/${encodeURIComponent(tag.id)}`, 'PATCH', { name: trimmed })
       setFolderTags(res.folderTags || [])
       setFolderTagMap(res.folderTagMap || {})
-      flash(`标签已重命名为「${trimmed}」`)
+      flash(`工作区已重命名为「${trimmed}」`)
     } catch (err) {
       setError(err.message)
     }
@@ -2039,9 +2175,9 @@ export default function App() {
   const deleteTag = useCallback(async (tag, memberCount) => {
     if (memberCount > 0) {
       const ok = await askConfirm({
-        title: '删除标签',
-        message: `删除标签「${tag.name}」？\n里面的 ${memberCount} 个文件夹会回到「未分类」，不会从媒体库移除。`,
-        confirmLabel: '删除标签',
+        title: '删除工作区',
+        message: `删除工作区「${tag.name}」？\n里面的 ${memberCount} 个文件夹会回到「未归类」，本地文件不会被移动或删除。`,
+        confirmLabel: '删除工作区',
         danger: true,
       })
       if (!ok) return
@@ -2053,11 +2189,12 @@ export default function App() {
       if (colorPickerTagId === tag.id) setColorPickerTagId('')
       if (editingTagId === tag.id) cancelRenameTag()
       if (tagFilter === tag.id) setTagFilter('')
-      flash(`已删除标签「${tag.name}」`)
+      if (workspaceView === tag.id) setWorkspaceView('')
+      flash(`已删除工作区「${tag.name}」`)
     } catch (err) {
       setError(err.message)
     }
-  }, [colorPickerTagId, editingTagId, tagFilter, cancelRenameTag, flash])
+  }, [colorPickerTagId, editingTagId, tagFilter, workspaceView, cancelRenameTag, flash])
 
   const setDropTarget = useCallback((next) => {
     setDropIndicator((prev) => {
@@ -2098,6 +2235,7 @@ export default function App() {
       if (Array.isArray(res.folders)) setFolders(res.folders)
       if (res.folderTagMap) setFolderTagMap(res.folderTagMap)
       if (Array.isArray(res.folderTags)) setFolderTags(res.folderTags)
+      if (res.folderColors) setFolderColors(res.folderColors)
     } catch (err) {
       await loadLibrary().catch(() => {})
       setError(err.message)
@@ -2121,27 +2259,41 @@ export default function App() {
     if (source) applyFolderMove({ folder: source, targetTagId })
   }
 
-  const renderFolderItem = (folder, tagColor = '') => {
+  const renderFolderItem = (folder) => {
     const count = folderCounts.get(folder) || 0
     const isEditing = editingFolder === folder
+    const isMenuOpen = folderMenuPath === folder
+    const folderColor = folderColors[folder] || ''
+    const assignedWorkspaceId = folderTagMap[folder] || ''
     const label = folderLabel(folder)
     const isDropItem = dropIndicator?.type === 'folder' && dropIndicator.folder === folder
+    const selectFolder = () => {
+      setDetailId(null)
+      setView('all')
+      setFilter('all')
+      setTagFilter('')
+      setColorFilter('')
+      setWorkspaceView('')
+      setQuery('')
+      setSubDir('')
+      setFolderView((prev) => (prev === folder ? '' : folder))
+    }
     return (
       <li
         key={folder}
         title={folder}
-        data-tag-color={tagColor || undefined}
-        draggable={!isEditing}
+        draggable={!isEditing && !isMenuOpen}
         className={[
           folderView === folder ? 'is-active' : '',
           isEditing ? 'is-editing' : '',
+          isMenuOpen ? 'is-menu-open' : '',
           draggingFolder === folder ? 'is-dragging' : '',
           isDropItem ? `is-drop-${dropIndicator.position}` : '',
         ].filter(Boolean).join(' ')}
         role="button"
         tabIndex={0}
         onDragStart={(event) => {
-          if (isEditing) {
+          if (isEditing || isMenuOpen) {
             event.preventDefault()
             return
           }
@@ -2181,115 +2333,203 @@ export default function App() {
         onDragEnd={clearFolderDrag}
         onClick={() => {
           if (isEditing) return
-          setDetailId(null)
-          setView('all')
-          setFilter('all')
-          setTagFilter('')
-          setQuery('')
-          setSubDir('')
-          setFolderView((prev) => (prev === folder ? '' : folder))
+          selectFolder()
         }}
         onKeyDown={(event) => {
           if (isEditing) return
           if (event.key !== 'Enter' && event.key !== ' ') return
           event.preventDefault()
-          setDetailId(null)
-          setView('all')
-          setFilter('all')
-          setTagFilter('')
-          setQuery('')
-          setSubDir('')
-          setFolderView((prev) => (prev === folder ? '' : folder))
+          selectFolder()
         }}
       >
-        <span className="slot-dot" aria-hidden="true" />
-        <span className="slot-info">
+        <div className="folder-item-row">
+          <button
+            type="button"
+            className={`slot-bar ${folderColor ? 'is-colored' : ''}`}
+            data-tag-color={folderColor || undefined}
+            title={`颜色标签：${getTagColorLabel(folderColor)}（点击设置色标与工作区）`}
+            aria-label={`设置 ${label} 颜色标签`}
+            onClick={(event) => {
+              event.stopPropagation()
+              setColorPickerTagId('')
+              setFolderMenuPath((prev) => (prev === folder ? '' : folder))
+            }}
+          />
+          <span className="slot-info">
+            {isEditing ? (
+              <input
+                className="folder-rename-input"
+                type="text"
+                value={folderDraft}
+                autoFocus
+                maxLength={80}
+                aria-label="重命名文件夹"
+                onFocus={(event) => event.target.select()}
+                onClick={(event) => event.stopPropagation()}
+                onChange={(event) => setFolderDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  event.stopPropagation()
+                  if (event.nativeEvent?.isComposing || event.keyCode === 229) return
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    commitRenameFolder(folder, event.currentTarget.value)
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    cancelRenameFolder()
+                  }
+                }}
+                onBlur={(event) => commitRenameFolder(folder, event.currentTarget.value)}
+              />
+            ) : (
+              <span className="folder-name">{label}</span>
+            )}
+            <span className="slot-path">{count} 集</span>
+          </span>
           {isEditing ? (
-            <input
-              className="folder-rename-input"
-              type="text"
-              value={folderDraft}
-              autoFocus
-              maxLength={80}
-              aria-label="重命名文件夹"
-              onFocus={(event) => event.target.select()}
-              onClick={(event) => event.stopPropagation()}
-              onChange={(event) => setFolderDraft(event.target.value)}
-              onKeyDown={(event) => {
-                event.stopPropagation()
-                if (event.nativeEvent?.isComposing || event.keyCode === 229) return
-                if (event.key === 'Enter') {
-                  event.preventDefault()
-                  commitRenameFolder(folder, event.currentTarget.value)
-                } else if (event.key === 'Escape') {
-                  event.preventDefault()
+            <span className="folder-actions">
+              <button
+                type="button"
+                className="folder-rename"
+                title="保存"
+                aria-label="保存文件夹名称"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  commitRenameFolder(folder, folderDraft)
+                }}
+              ><Icon name="check" size={13} /></button>
+              <button
+                type="button"
+                className="folder-remove"
+                title="取消"
+                aria-label="取消重命名"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={(event) => {
+                  event.stopPropagation()
                   cancelRenameFolder()
-                }
-              }}
-              onBlur={(event) => commitRenameFolder(folder, event.currentTarget.value)}
-            />
+                }}
+              >×</button>
+            </span>
           ) : (
-            <span className="folder-name">{label}</span>
+            <span className="folder-actions">
+              <button
+                type="button"
+                className={`folder-tag-btn ${isMenuOpen ? 'is-on' : ''}`}
+                data-tag-color={folderColor || undefined}
+                title="色标与工作区"
+                aria-label={`设置 ${label} 色标与工作区`}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  setColorPickerTagId('')
+                  setFolderMenuPath((prev) => (prev === folder ? '' : folder))
+                }}
+              ><Icon name="tag" size={13} /></button>
+              <button
+                type="button"
+                className="folder-rename"
+                title="重命名"
+                aria-label={`重命名 ${label}`}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  setFolderMenuPath('')
+                  startRenameFolder(folder)
+                }}
+              ><Icon name="edit" size={13} /></button>
+              <button
+                type="button"
+                className="folder-remove"
+                title="移除"
+                aria-label={`移除 ${label}`}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  removeFolder(folder)
+                }}
+              >×</button>
+            </span>
           )}
-          <span className="slot-path">{count} 集</span>
-        </span>
-        {isEditing ? (
-          <span className="folder-actions">
-            <button
-              type="button"
-              className="folder-rename"
-              title="保存"
-              aria-label="保存文件夹名称"
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={(event) => {
-                event.stopPropagation()
-                commitRenameFolder(folder, folderDraft)
-              }}
-            ><Icon name="check" size={13} /></button>
-            <button
-              type="button"
-              className="folder-remove"
-              title="取消"
-              aria-label="取消重命名"
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={(event) => {
-                event.stopPropagation()
-                cancelRenameFolder()
-              }}
-            >×</button>
-          </span>
-        ) : (
-          <span className="folder-actions">
-            <button
-              type="button"
-              className="folder-rename"
-              title="重命名"
-              aria-label={`重命名 ${label}`}
-              onClick={(event) => {
-                event.stopPropagation()
-                startRenameFolder(folder)
-              }}
-            ><Icon name="edit" size={13} /></button>
-            <button
-              type="button"
-              className="folder-remove"
-              title="移除"
-              aria-label={`移除 ${label}`}
-              onClick={(event) => {
-                event.stopPropagation()
-                removeFolder(folder)
-              }}
-            >×</button>
-          </span>
-        )}
+        </div>
+        {isMenuOpen ? (
+          <div
+            className="folder-meta-popover"
+            onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              event.stopPropagation()
+              if (event.key === 'Escape') setFolderMenuPath('')
+            }}
+          >
+            <div className="folder-meta-head">
+              <span className="folder-meta-label">竖条色标</span>
+              <button
+                type="button"
+                className="folder-meta-close"
+                aria-label="关闭颜色与工作区面板"
+                onClick={() => setFolderMenuPath('')}
+              >×</button>
+            </div>
+            <div className="color-bar-row" role="radiogroup" aria-label={`选择「${label}」竖条颜色`}>
+              <button
+                type="button"
+                className={`color-bar-swatch is-default ${!folderColor ? 'is-selected' : ''}`}
+                title="默认绿"
+                aria-label="默认绿"
+                aria-checked={!folderColor}
+                role="radio"
+                onClick={() => changeFolderColor(folder, '')}
+              />
+              {TAG_COLORS.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  data-tag-color={c.id}
+                  className={`color-bar-swatch ${folderColor === c.id ? 'is-selected' : ''}`}
+                  title={c.label}
+                  aria-label={c.label}
+                  aria-checked={folderColor === c.id}
+                  role="radio"
+                  onClick={() => changeFolderColor(folder, c.id)}
+                />
+              ))}
+            </div>
+            <div className="folder-meta-label">逻辑工作区</div>
+            <div className="workspace-assign-row">
+              <button
+                type="button"
+                className={`workspace-pill ${!assignedWorkspaceId ? 'is-selected' : ''}`}
+                onClick={() => assignFolderWorkspace(folder, '')}
+              >未归类</button>
+              {folderTags.map((ws) => (
+                <button
+                  key={ws.id}
+                  type="button"
+                  data-tag-color={ws.color}
+                  className={`workspace-pill ${assignedWorkspaceId === ws.id ? 'is-selected' : ''}`}
+                  onClick={() => assignFolderWorkspace(folder, ws.id)}
+                >
+                  <span className="workspace-pill-dot" aria-hidden="true" />
+                  <span>{ws.name}</span>
+                </button>
+              ))}
+              <button
+                type="button"
+                className="workspace-pill is-add"
+                onClick={() => {
+                  setPendingWorkspaceFolder(folder)
+                  setCreatingTag(true)
+                  setFolderMenuPath('')
+                }}
+              >+ 新建工作区</button>
+            </div>
+          </div>
+        ) : null}
       </li>
     )
   }
 
   const transcribeFolderAll = useCallback(async () => {
-    if (!folderView || folderBatchBusy) return
+    if ((!folderView && !activeWorkspace) || folderBatchBusy) return
+    const scopeUnit = activeWorkspace ? '工作区' : '文件夹'
     if (!folderScopeItems.length) {
-      flash('这个文件夹里还没有可听写的音频')
+      flash(`这个${scopeUnit}里还没有可听写的音频`)
       return
     }
     const cloud = (txSettings?.provider || 'api') === 'api'
@@ -2315,7 +2555,7 @@ export default function App() {
     }
     if (folderActiveItems.length > 0) {
       setJobsOpen(true)
-      flash(`这个文件夹有 ${folderActiveItems.length} 集正在听写队列中`)
+      flash(`这个${scopeUnit}有 ${folderActiveItems.length} 集正在听写队列中`)
       return
     }
     const ok = await askConfirm({
@@ -2334,12 +2574,13 @@ export default function App() {
     } finally {
       setFolderBatchBusy(false)
     }
-  }, [folderView, folderBatchBusy, folderScopeItems, folderPendingItems, folderActiveItems, viewTitle, txSettings, submitBatch, flash])
+  }, [folderView, activeWorkspace, folderBatchBusy, folderScopeItems, folderPendingItems, folderActiveItems, viewTitle, txSettings, submitBatch, flash])
 
   const transcribeAndTranslateFolderAll = useCallback(async () => {
-    if (!folderView || folderBatchBusy) return
+    if ((!folderView && !activeWorkspace) || folderBatchBusy) return
+    const scopeUnit = activeWorkspace ? '工作区' : '文件夹'
     if (!folderScopeItems.length) {
-      flash('这个文件夹里还没有可听写的音频')
+      flash(`这个${scopeUnit}里还没有可听写的音频`)
       return
     }
     const asrCloud = (txSettings?.provider || 'api') === 'api'
@@ -2383,7 +2624,7 @@ export default function App() {
 
     if (folderActiveItems.length > 0) {
       setJobsOpen(true)
-      flash(`这个文件夹有 ${folderActiveItems.length} 集正在处理队列中`)
+      flash(`这个${scopeUnit}有 ${folderActiveItems.length} 集正在处理队列中`)
       return
     }
 
@@ -2410,6 +2651,7 @@ export default function App() {
     }
   }, [
     folderView,
+    activeWorkspace,
     folderBatchBusy,
     folderScopeItems,
     folderTranslatePendingItems,
@@ -2451,6 +2693,67 @@ export default function App() {
     return Math.min(100, Math.max(0, (saved.position / item.duration) * 100))
   }
 
+  const renderScopeBatchActions = (scopeUnit) => (
+    <div className="folder-bar-actions">
+      {folderScopeItems.length > 0 ? (
+        folderActiveItems.length > 0 ? (
+          <button
+            type="button"
+            className="folder-bar-status is-running"
+            onClick={() => setJobsOpen(true)}
+            title="点击查看转写任务队列"
+          >
+            队列中 {folderActiveItems.length} 集
+          </button>
+        ) : folderPendingItems.length > 0 ? (
+          <span className="folder-bar-status">未听写 {folderPendingItems.length} / {folderScopeItems.length} 集</span>
+        ) : (
+          <span className="folder-bar-status">已全部听写（{folderScopeItems.length} 集）</span>
+        )
+      ) : null}
+      <button
+        type="button"
+        className={`btn ${folderPendingItems.length > 0 ? 'primary' : ''} folder-transcribe-btn`}
+        onClick={transcribeFolderAll}
+        disabled={folderBatchBusy || folderScopeItems.length === 0}
+        title={
+          folderScopeItems.length === 0
+            ? `这个${scopeUnit}里没有音频`
+            : folderPendingItems.length > 0
+              ? `批量听写当前${scopeUnit}下未转写的 ${folderPendingItems.length} 集`
+              : folderActiveItems.length > 0
+                ? '查看正在进行的听写任务'
+                : '所有单集都已有字幕，点击可全部重新听写'
+        }
+      >
+        <Icon name="wave" size={14} />
+        <span>{folderBatchBusy ? '排队中…' : '全部听写'}</span>
+        {folderPendingItems.length > 0 ? <span className="folder-transcribe-badge">{folderPendingItems.length}</span> : null}
+      </button>
+      <button
+        type="button"
+        className={`btn ${folderTranslatePendingItems.length > 0 ? 'is-translate' : ''} folder-transcribe-btn`}
+        onClick={transcribeAndTranslateFolderAll}
+        disabled={folderBatchBusy || folderScopeItems.length === 0}
+        title={
+          folderScopeItems.length === 0
+            ? `这个${scopeUnit}里没有音频`
+            : folderTranslatePendingItems.length > 0
+              ? `一键完成当前${scopeUnit}的听写与${folderTranslateLabel}翻译，待处理 ${folderTranslatePendingItems.length} 集`
+              : folderActiveItems.length > 0
+                ? '查看正在进行的听写与翻译任务'
+                : `所有单集都已有字幕和${folderTranslateLabel}译文，点击可全部重新听写加翻译`
+        }
+      >
+        <Icon name="translate" size={14} />
+        <span>{folderBatchBusy ? '排队中…' : '全部听写加翻译'}</span>
+        {folderTranslatePendingItems.length > 0 ? (
+          <span className="folder-transcribe-badge">{folderTranslatePendingItems.length}</span>
+        ) : null}
+      </button>
+    </div>
+  )
+
   return (
     <div
       className={`shell ${navCollapsed ? 'nav-collapsed' : ''}`}
@@ -2475,7 +2778,7 @@ export default function App() {
         <div className="brand">
           <span className="brand-mark"><Icon name="wave" size={16} /></span>
           <span className="brand-name">Podwave</span>
-          <span className="brand-version">0.16</span>
+          <span className="brand-version">0.17</span>
           <button className="icon-btn brand-collapse" title="收起侧边栏" onClick={toggleNav}>
             <Icon name="chevron-left" size={16} />
           </button>
@@ -2491,10 +2794,13 @@ export default function App() {
           ].map(([key, label, count]) => (
             <button
               key={key}
-              className={`nav-item ${view === key && !folderView ? 'active' : ''}`}
+              className={`nav-item ${view === key && !folderView && !workspaceView ? 'active' : ''}`}
               onClick={() => {
                 setDetailId(null)
                 setFolderView('')
+                setWorkspaceView('')
+                setColorFilter('')
+                setFolderMenuPath('')
                 setSubDir('')
                 setView(key)
                 if (key === 'live') loadLiveHistory()
@@ -2516,14 +2822,17 @@ export default function App() {
               <button
                 type="button"
                 className={`rack-tag-btn ${creatingTag ? 'is-on' : ''}`}
-                title="新建分类标签"
+                title="新建逻辑工作区（仅归类，不移动本地文件夹）"
                 onClick={() => {
-                  setCreatingTag((prev) => !prev)
+                  setCreatingTag((prev) => {
+                    if (prev) setPendingWorkspaceFolder('')
+                    return !prev
+                  })
                   setColorPickerTagId('')
                 }}
               >
-                <Icon name="tag" size={12} />
-                <span>标签</span>
+                <Icon name="workspace" size={12} />
+                <span>工作区</span>
               </button>
               <button className="rack-add-btn" title="添加与管理文件夹" onClick={() => setAddOpen(true)}>
                 <Icon name="plus" size={13} />
@@ -2540,19 +2849,25 @@ export default function App() {
                 value={newTagName}
                 autoFocus
                 maxLength={40}
-                placeholder="标签名称，如 英语 / 科技"
-                aria-label="新标签名称"
+                placeholder="工作区名称，如 英语精听 / 科技"
+                aria-label="新工作区名称"
                 onChange={(event) => setNewTagName(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.nativeEvent?.isComposing || event.keyCode === 229) return
                   if (event.key === 'Escape') {
                     event.preventDefault()
                     setCreatingTag(false)
+                    setPendingWorkspaceFolder('')
                     setNewTagName('')
                   }
                 }}
               />
-              <div className="tag-color-row" role="radiogroup" aria-label="标签颜色">
+              <div className="tag-editor-hint">
+                {pendingWorkspaceFolder
+                  ? `逻辑归类「${folderLabel(pendingWorkspaceFolder)}」，不改动本地路径`
+                  : '逻辑归类，不改变磁盘上的真实目录位置'}
+              </div>
+              <div className="tag-color-row" role="radiogroup" aria-label="工作区颜色">
                 {TAG_COLORS.map((c) => (
                   <button
                     key={c.id}
@@ -2573,6 +2888,7 @@ export default function App() {
                   className="mini-link"
                   onClick={() => {
                     setCreatingTag(false)
+                    setPendingWorkspaceFolder('')
                     setNewTagName('')
                   }}
                 >取消</button>
@@ -2595,6 +2911,18 @@ export default function App() {
                 const isCollapsed = Boolean(collapsedTags[tag.id])
                 const isEditingTag = editingTagId === tag.id
                 const isDropTarget = dropIndicator?.type === 'tag' && dropIndicator.tagId === tag.id
+                const toggleWorkspaceView = () => {
+                  setDetailId(null)
+                  setFolderView('')
+                  setSubDir('')
+                  setView('all')
+                  setFilter('all')
+                  setTagFilter('')
+                  setColorFilter('')
+                  setQuery('')
+                  setWorkspaceView((prev) => (prev === tag.id ? '' : tag.id))
+                  setCollapsedTags((prev) => (prev[tag.id] ? { ...prev, [tag.id]: false } : prev))
+                }
                 return (
                   <section
                     key={tag.id}
@@ -2602,18 +2930,19 @@ export default function App() {
                     className={`tag-group ${isCollapsed ? 'is-collapsed' : ''} ${isDropTarget ? 'is-drop-target' : ''}`}
                   >
                     <div
-                      className="tag-head"
+                      className={`tag-head ${workspaceView === tag.id ? 'is-active' : ''}`}
                       role="button"
                       tabIndex={0}
+                      title={`打开「${tag.name}」工作区（共 ${groupFolders.length} 个文件夹）`}
                       onClick={() => {
                         if (isEditingTag) return
-                        setCollapsedTags((prev) => ({ ...prev, [tag.id]: !prev[tag.id] }))
+                        toggleWorkspaceView()
                       }}
                       onKeyDown={(event) => {
                         if (isEditingTag) return
                         if (event.key !== 'Enter' && event.key !== ' ') return
                         event.preventDefault()
-                        setCollapsedTags((prev) => ({ ...prev, [tag.id]: !prev[tag.id] }))
+                        toggleWorkspaceView()
                       }}
                       onDragOver={(event) => handleGroupDragOver(event, { type: 'tag', tagId: tag.id })}
                       onDragLeave={(event) => {
@@ -2622,9 +2951,18 @@ export default function App() {
                       }}
                       onDrop={(event) => handleGroupDrop(event, tag.id)}
                     >
-                      <span className="tag-chevron" aria-hidden="true">
+                      <button
+                        type="button"
+                        className="tag-chevron-btn"
+                        aria-label={isCollapsed ? `展开工作区 ${tag.name}` : `折叠工作区 ${tag.name}`}
+                        title={isCollapsed ? '展开' : '折叠'}
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          setCollapsedTags((prev) => ({ ...prev, [tag.id]: !prev[tag.id] }))
+                        }}
+                      >
                         <Icon name="chevron-right" size={12} />
-                      </span>
+                      </button>
                       <span className="tag-dot" aria-hidden="true" />
                       {isEditingTag ? (
                         <input
@@ -2633,7 +2971,7 @@ export default function App() {
                           value={tagDraft}
                           autoFocus
                           maxLength={40}
-                          aria-label="重命名标签"
+                          aria-label="重命名工作区"
                           onFocus={(event) => event.target.select()}
                           onClick={(event) => event.stopPropagation()}
                           onChange={(event) => setTagDraft(event.target.value)}
@@ -2662,7 +3000,7 @@ export default function App() {
                             type="button"
                             className="folder-rename"
                             title="保存"
-                            aria-label="保存标签名称"
+                            aria-label="保存工作区名称"
                             onMouseDown={(event) => event.preventDefault()}
                             onClick={(event) => {
                               event.stopPropagation()
@@ -2673,7 +3011,7 @@ export default function App() {
                             type="button"
                             className="folder-remove"
                             title="取消"
-                            aria-label="取消重命名标签"
+                            aria-label="取消重命名工作区"
                             onMouseDown={(event) => event.preventDefault()}
                             onClick={(event) => {
                               event.stopPropagation()
@@ -2687,7 +3025,7 @@ export default function App() {
                             type="button"
                             className="tag-color-btn"
                             title="更换颜色"
-                            aria-label={`更换「${tag.name}」标签颜色`}
+                            aria-label={`更换「${tag.name}」工作区颜色`}
                             onClick={(event) => {
                               event.stopPropagation()
                               setColorPickerTagId((prev) => (prev === tag.id ? '' : tag.id))
@@ -2696,8 +3034,8 @@ export default function App() {
                           <button
                             type="button"
                             className="folder-rename"
-                            title="重命名标签"
-                            aria-label={`重命名标签 ${tag.name}`}
+                            title="重命名工作区"
+                            aria-label={`重命名工作区 ${tag.name}`}
                             onClick={(event) => {
                               event.stopPropagation()
                               startRenameTag(tag)
@@ -2706,8 +3044,8 @@ export default function App() {
                           <button
                             type="button"
                             className="folder-remove"
-                            title="删除标签"
-                            aria-label={`删除标签 ${tag.name}`}
+                            title="删除工作区"
+                            aria-label={`删除工作区 ${tag.name}`}
                             onClick={(event) => {
                               event.stopPropagation()
                               deleteTag(tag, groupFolders.length)
@@ -2741,7 +3079,7 @@ export default function App() {
                     {!isCollapsed ? (
                       groupFolders.length > 0 ? (
                         <ul className="folder-list">
-                          {groupFolders.map((folder) => renderFolderItem(folder, tag.color))}
+                          {groupFolders.map((folder) => renderFolderItem(folder))}
                         </ul>
                       ) : (
                         <div
@@ -2753,7 +3091,7 @@ export default function App() {
                           }}
                           onDrop={(event) => handleGroupDrop(event, tag.id)}
                         >
-                          拖动文件夹到这里分类
+                          拖动文件夹到这里归入工作区
                         </div>
                       )
                     ) : null}
@@ -2763,7 +3101,7 @@ export default function App() {
 
               {folderTags.length === 0 ? (
                 <ul className="folder-list">
-                  {folderLayout.ungrouped.map((folder) => renderFolderItem(folder, ''))}
+                  {folderLayout.ungrouped.map((folder) => renderFolderItem(folder))}
                 </ul>
               ) : folderLayout.ungrouped.length > 0 ? (
                 <section className="ungrouped-section">
@@ -2776,11 +3114,11 @@ export default function App() {
                     }}
                     onDrop={(event) => handleGroupDrop(event, '')}
                   >
-                    <span>未分类</span>
+                    <span>未归类</span>
                     <span className="tag-count">{folderLayout.ungrouped.length}</span>
                   </div>
                   <ul className="folder-list">
-                    {folderLayout.ungrouped.map((folder) => renderFolderItem(folder, ''))}
+                    {folderLayout.ungrouped.map((folder) => renderFolderItem(folder))}
                   </ul>
                 </section>
               ) : draggingFolder && folderTagMap[draggingFolder] ? (
@@ -2793,7 +3131,7 @@ export default function App() {
                   }}
                   onDrop={(event) => handleGroupDrop(event, '')}
                 >
-                  拖到这里移出标签（未分类）
+                  拖到这里移出工作区（未归类）
                 </div>
               ) : null}
             </div>
@@ -3060,7 +3398,7 @@ export default function App() {
                 {label}
               </button>
             ))}
-            {!folderView && folderTags.length > 0 ? (
+            {!folderView && !workspaceView && folderTags.length > 0 ? (
               <>
                 <span className="chip-sep" aria-hidden="true" />
                 <button
@@ -3068,7 +3406,7 @@ export default function App() {
                   className={`chip ${!tagFilter ? 'is-on' : ''}`}
                   onClick={() => setTagFilter('')}
                 >
-                  全部类型
+                  全部工作区
                 </button>
                 {folderTags.map((tag) => (
                   <button
@@ -3087,8 +3425,34 @@ export default function App() {
                   className={`chip ${tagFilter === '__ungrouped__' ? 'is-on' : ''}`}
                   onClick={() => setTagFilter((prev) => (prev === '__ungrouped__' ? '' : '__ungrouped__'))}
                 >
-                  未分类
+                  未归类
                 </button>
+              </>
+            ) : null}
+            {!folderView && usedFolderColors.length > 0 ? (
+              <>
+                <span className="chip-sep" aria-hidden="true" />
+                {colorFilter ? (
+                  <button
+                    type="button"
+                    className="chip"
+                    onClick={() => setColorFilter('')}
+                  >
+                    全部色标
+                  </button>
+                ) : null}
+                {usedFolderColors.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    data-tag-color={c.id}
+                    className={`chip ${colorFilter === c.id ? 'is-on' : ''}`}
+                    onClick={() => setColorFilter((prev) => (prev === c.id ? '' : c.id))}
+                  >
+                    <span className="chip-bar" aria-hidden="true" />
+                    <span>{c.label}</span>
+                  </button>
+                ))}
               </>
             ) : null}
           </div>
@@ -3098,11 +3462,11 @@ export default function App() {
                 <span>排布</span>
                 <select
                   className="group-select"
-                  value={groupBy}
+                  value={effectiveGroupBy}
                   onChange={(event) => changeGroupBy(event.target.value)}
                   aria-label="单集排布方式"
                 >
-                  {EPISODE_GROUP_MODES.map((mode) => (
+                  {availableGroupModes.map((mode) => (
                     <option key={mode.id} value={mode.id}>{mode.label}</option>
                   ))}
                 </select>
@@ -3110,7 +3474,7 @@ export default function App() {
             </div>
           ) : null}
         </div>
-        {view === 'all' && !query && continueList.length > 0 ? (
+        {view === 'all' && !workspaceView && !query && continueList.length > 0 ? (
           <section className="continue">
             <h2>接着听</h2>
             <div className="continue-row">
@@ -3147,80 +3511,98 @@ export default function App() {
           </section>
         ) : null}
 
-        {folderView ? (
-          <div className="folder-bar">
-            <nav className="crumbs" aria-label="目录">
-              {crumbs.map((crumb, index) => (
-                <span key={crumb.rel || 'root'} className="crumb-item">
-                  {index > 0 ? <span className="crumb-sep">/</span> : <Icon name="folder" size={14} />}
-                  <button
-                    className={`crumb ${index === crumbs.length - 1 ? 'is-current' : ''}`}
-                    onClick={() => setSubDir(crumb.rel)}
-                    disabled={index === crumbs.length - 1}
-                  >
-                    {crumb.label}
-                  </button>
-                </span>
-              ))}
-            </nav>
-            <div className="folder-bar-actions">
-              {folderScopeItems.length > 0 ? (
-                folderActiveItems.length > 0 ? (
+        {folderView ? (() => {
+          const folderWsId = folderTagMap[folderView] || ''
+          const folderWs = folderWsId ? folderTags.find((t) => t.id === folderWsId) : null
+          const folderColor = folderColors[folderView] || ''
+          return (
+            <div className="folder-bar">
+              <div className="folder-bar-left">
+                <span
+                  className={`slot-bar-mini ${folderColor ? 'is-colored' : ''}`}
+                  data-tag-color={folderColor || undefined}
+                  title={`竖条色标：${getTagColorLabel(folderColor)}`}
+                  aria-hidden="true"
+                />
+                <nav className="crumbs" aria-label="目录">
+                  {crumbs.map((crumb, index) => (
+                    <span key={crumb.rel || 'root'} className="crumb-item">
+                      {index > 0 ? <span className="crumb-sep">/</span> : <Icon name="folder" size={14} />}
+                      <button
+                        className={`crumb ${index === crumbs.length - 1 ? 'is-current' : ''}`}
+                        onClick={() => setSubDir(crumb.rel)}
+                        disabled={index === crumbs.length - 1}
+                      >
+                        {crumb.label}
+                      </button>
+                    </span>
+                  ))}
+                </nav>
+                {folderWs ? (
                   <button
                     type="button"
-                    className="folder-bar-status is-running"
-                    onClick={() => setJobsOpen(true)}
-                    title="点击查看转写任务队列"
+                    className="folder-ws-pill"
+                    data-tag-color={folderWs.color}
+                    title={`打开工作区「${folderWs.name}」`}
+                    onClick={() => {
+                      setFolderView('')
+                      setSubDir('')
+                      setColorFilter('')
+                      setWorkspaceView(folderWs.id)
+                    }}
                   >
-                    队列中 {folderActiveItems.length} 集
+                    <span className="workspace-pill-dot" aria-hidden="true" />
+                    <span>{folderWs.name}</span>
                   </button>
-                ) : folderPendingItems.length > 0 ? (
-                  <span className="folder-bar-status">未听写 {folderPendingItems.length} / {folderScopeItems.length} 集</span>
-                ) : (
-                  <span className="folder-bar-status">已全部听写（{folderScopeItems.length} 集）</span>
-                )
-              ) : null}
-              <button
-                type="button"
-                className={`btn ${folderPendingItems.length > 0 ? 'primary' : ''} folder-transcribe-btn`}
-                onClick={transcribeFolderAll}
-                disabled={folderBatchBusy || folderScopeItems.length === 0}
-                title={
-                  folderScopeItems.length === 0
-                    ? '这个文件夹里没有音频'
-                    : folderPendingItems.length > 0
-                      ? `批量听写当前文件夹下未转写的 ${folderPendingItems.length} 集（含子文件夹）`
-                      : folderActiveItems.length > 0
-                        ? '查看正在进行的听写任务'
-                        : '所有单集都已有字幕，点击可全部重新听写'
-                }
-              >
-                <Icon name="wave" size={14} />
-                <span>{folderBatchBusy ? '排队中…' : '全部听写'}</span>
-                {folderPendingItems.length > 0 ? <span className="folder-transcribe-badge">{folderPendingItems.length}</span> : null}
-              </button>
-              <button
-                type="button"
-                className={`btn ${folderTranslatePendingItems.length > 0 ? 'is-translate' : ''} folder-transcribe-btn`}
-                onClick={transcribeAndTranslateFolderAll}
-                disabled={folderBatchBusy || folderScopeItems.length === 0}
-                title={
-                  folderScopeItems.length === 0
-                    ? '这个文件夹里没有音频'
-                    : folderTranslatePendingItems.length > 0
-                      ? `一键完成当前文件夹（含子文件夹）的听写与${folderTranslateLabel}翻译，待处理 ${folderTranslatePendingItems.length} 集`
-                      : folderActiveItems.length > 0
-                        ? '查看正在进行的听写与翻译任务'
-                        : `所有单集都已有字幕和${folderTranslateLabel}译文，点击可全部重新听写加翻译`
-                }
-              >
-                <Icon name="translate" size={14} />
-                <span>{folderBatchBusy ? '排队中…' : '全部听写加翻译'}</span>
-                {folderTranslatePendingItems.length > 0 ? (
-                  <span className="folder-transcribe-badge">{folderTranslatePendingItems.length}</span>
                 ) : null}
-              </button>
+              </div>
+              {renderScopeBatchActions('文件夹')}
             </div>
+          )
+        })() : activeWorkspace ? (
+          <div className="workspace-bar">
+            <div className="workspace-bar-left">
+              <div className="workspace-bar-head">
+                <span className="workspace-badge" data-tag-color={activeWorkspace.color}>
+                  <Icon name="workspace" size={13} />
+                  <span>{activeWorkspace.name}</span>
+                </span>
+                <span className="workspace-kind-tag">逻辑工作区</span>
+                {activeWorkspaceFolders.length === 0 ? (
+                  <span className="workspace-empty-hint">拖动左侧文件夹到这里归类，本地文件夹不会移动</span>
+                ) : null}
+              </div>
+              {activeWorkspaceFolders.length > 0 ? (
+                <div className="workspace-folder-pills">
+                  {activeWorkspaceFolders.map((folder) => {
+                    const color = folderColors[folder] || ''
+                    return (
+                      <button
+                        key={folder}
+                        type="button"
+                        className="workspace-folder-pill"
+                        title={`进入文件夹「${folderLabel(folder)}」（${folder}）`}
+                        onClick={() => {
+                          setWorkspaceView('')
+                          setSubDir('')
+                          setColorFilter('')
+                          setFolderView(folder)
+                        }}
+                      >
+                        <span
+                          className={`slot-bar-mini ${color ? 'is-colored' : ''}`}
+                          data-tag-color={color || undefined}
+                          aria-hidden="true"
+                        />
+                        <span className="workspace-folder-name">{folderLabel(folder)}</span>
+                        <span className="workspace-folder-count">{folderCounts.get(folder) || 0}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              ) : null}
+            </div>
+            {renderScopeBatchActions('工作区')}
           </div>
         ) : null}
 
@@ -3262,13 +3644,15 @@ export default function App() {
                   ? '添加一个存放播客音频的文件夹，Podwave 会自动列出所有单集。'
                   : folderView
                     ? `这个文件夹里没有直接放在这里的音频${childDirs.length ? '，点上面的子文件夹进去看看' : '。'}`
-
-                    : '换个关键词或切回全部单集。'}
+                    : activeWorkspace && activeWorkspaceFolders.length === 0
+                      ? '这个工作区里还没有文件夹，可以把左侧的文件夹拖进来或点击文件夹彩色按钮归类。'
+                      : '换个关键词或切回全部单集。'}
               </p>
               {items.length === 0 ? <button className="btn primary" onClick={() => setAddOpen(true)}>添加文件夹</button> : null}
               {items.length > 0 && folderView ? <button className="btn" onClick={() => setFolderView('')}>清除文件夹筛选</button> : null}
+              {items.length > 0 && activeWorkspace ? <button className="btn" onClick={() => setWorkspaceView('')}>返回全部单集</button> : null}
             </div>
-          ) : !folderView && groupBy !== 'none' && episodeGroups.length > 0 ? (
+          ) : !folderView && effectiveGroupBy !== 'none' && episodeGroups.length > 0 ? (
             <div className="episode-groups">
               {episodeGroups.map((group) => {
                 const isCollapsed = Boolean(collapsedEpGroups[group.key])
@@ -3283,7 +3667,12 @@ export default function App() {
                       <span className="episode-group-chevron" aria-hidden="true">
                         <Icon name="chevron-right" size={13} />
                       </span>
-                      {group.color ? <span className="episode-group-dot" aria-hidden="true" /> : null}
+                      {group.color || group.key === 'color:__default__' ? (
+                        <span
+                          className={`episode-group-bar ${group.key === 'color:__default__' ? 'is-default' : ''}`}
+                          aria-hidden="true"
+                        />
+                      ) : null}
                       <span className="episode-group-title">{group.label}</span>
                       <span className="episode-group-count">{group.items.length} 集</span>
                     </button>
