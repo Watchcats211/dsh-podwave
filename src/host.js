@@ -9,17 +9,22 @@ import { createReadStream, createWriteStream } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
-import { DATA_DIR, COVERS_DIR } from './state.js'
+import { DATA_DIR, COVERS_DIR, TAG_COLOR_IDS } from './state.js'
 import {
   addFolderState,
+  createFolderTagState,
+  deleteFolderTagState,
   getState,
   updateState,
   initState,
   removeFolderState,
   removeProgressFor,
+  reorderFoldersState,
   setFolderNameState,
+  setFolderTagState,
   setProgress,
   setSettings,
+  updateFolderTagState,
 } from './state.js'
 import {
   loadXyz,
@@ -524,6 +529,22 @@ async function addFolderByPath(rawPath) {
   return folder
 }
 
+async function resolveMountedFolder(rawPath) {
+  const folders = getState().folders || []
+  const input = typeof rawPath === 'string' ? rawPath.trim() : ''
+  if (!input) return ''
+  if (folders.includes(input)) return input
+  const expanded = expandHome(input)
+  if (folders.includes(expanded)) return expanded
+  try {
+    const real = await realpath(expanded)
+    if (folders.includes(real)) return real
+  } catch {
+    /* 目录可能已从硬盘删除，按展开路径兜底 */
+  }
+  return expanded
+}
+
 async function startXyzDownloadAndTranscribe(id, { force = false, resume = false, realtime = false } = {}) {
   const item = getXyzItem(id)
   if (!item) throw new Error('单集不存在')
@@ -670,7 +691,13 @@ async function route(ctx, req, res) {
   }
   if (method === 'GET' && routePath === 'api/state') {
     const state = getState()
-    return json(res, 200, { folders: state.folders, folderNames: state.folderNames || {}, settings: state.settings })
+    return json(res, 200, {
+      folders: state.folders,
+      folderNames: state.folderNames || {},
+      folderTags: state.folderTags || [],
+      folderTagMap: state.folderTagMap || {},
+      settings: state.settings,
+    })
   }
   if (method === 'GET' && routePath === 'api/episodes') {
     const state = getState()
@@ -703,6 +730,8 @@ async function route(ctx, req, res) {
         .sort((a, b) => (b.mtime || 0) - (a.mtime || 0)),
       folders: state.folders,
       folderNames: state.folderNames || {},
+      folderTags: state.folderTags || [],
+      folderTagMap: state.folderTagMap || {},
       progress: state.progress,
       scan: getScanState(),
     })
@@ -1021,21 +1050,6 @@ async function route(ctx, req, res) {
   }
 
   if (routePath === 'api/folders') {
-    const resolveMountedFolder = async (rawPath) => {
-      const folders = getState().folders || []
-      const input = typeof rawPath === 'string' ? rawPath.trim() : ''
-      if (!input) return ''
-      if (folders.includes(input)) return input
-      const expanded = expandHome(input)
-      if (folders.includes(expanded)) return expanded
-      try {
-        const real = await realpath(expanded)
-        if (folders.includes(real)) return real
-      } catch {
-        /* 目录可能已从硬盘删除，按展开路径兜底 */
-      }
-      return expanded
-    }
     if (method === 'POST') {
       const body = await readJson(req)
       const folder = await addFolder(body?.path)
@@ -1043,7 +1057,14 @@ async function route(ctx, req, res) {
       scanLibrary()
         .then(() => refreshWatchers())
         .catch((error) => console.error('[dsh-podwave] scan failed:', error.message))
-      return json(res, 200, { folder, folders: getState().folders, folderNames: getState().folderNames || {} })
+      const state = getState()
+      return json(res, 200, {
+        folder,
+        folders: state.folders,
+        folderNames: state.folderNames || {},
+        folderTags: state.folderTags || [],
+        folderTagMap: state.folderTagMap || {},
+      })
     }
     if (method === 'PATCH') {
       const body = await readJson(req)
@@ -1051,9 +1072,29 @@ async function route(ctx, req, res) {
       const target = await resolveMountedFolder(body?.path)
       if (!target) return json(res, 400, { error: '缺少文件夹路径' })
       if (!folders.includes(target)) return json(res, 404, { error: '文件夹不在列表中' })
-      if (typeof body?.name !== 'string') return json(res, 400, { error: '缺少文件夹名称' })
-      const name = setFolderNameState(target, body.name)
-      return json(res, 200, { path: target, name, folderNames: getState().folderNames || {} })
+      const hasName = typeof body?.name === 'string'
+      const hasTagId = Boolean(body && Object.prototype.hasOwnProperty.call(body, 'tagId'))
+      if (!hasName && !hasTagId) return json(res, 400, { error: '没有可更新的文件夹属性' })
+      let tagId = getState().folderTagMap?.[target] || ''
+      if (hasTagId) {
+        if (body.tagId !== null && body.tagId !== undefined && typeof body.tagId !== 'string') {
+          return json(res, 400, { error: '标签参数格式不对' })
+        }
+        try {
+          tagId = setFolderTagState(target, body.tagId || '')
+        } catch (error) {
+          return json(res, 404, { error: error.message })
+        }
+      }
+      const name = hasName ? setFolderNameState(target, body.name) : (getState().folderNames?.[target] || '')
+      const state = getState()
+      return json(res, 200, {
+        path: target,
+        name,
+        tagId,
+        folderNames: state.folderNames || {},
+        folderTagMap: state.folderTagMap || {},
+      })
     }
     if (method === 'DELETE') {
       const body = await readJson(req)
@@ -1069,7 +1110,99 @@ async function route(ctx, req, res) {
       scanLibrary()
         .then(() => refreshWatchers())
         .catch((error) => console.error('[dsh-podwave] scan failed:', error.message))
-      return json(res, 200, { folders: next, folderNames: getState().folderNames || {} })
+      const state = getState()
+      return json(res, 200, {
+        folders: next,
+        folderNames: state.folderNames || {},
+        folderTags: state.folderTags || [],
+        folderTagMap: state.folderTagMap || {},
+      })
+    }
+    return json(res, 405, { error: '不支持的方法' })
+  }
+
+  if (routePath === 'api/folders/order' && method === 'PUT') {
+    const body = await readJson(req)
+    const folders = getState().folders || []
+    let moveTarget = ''
+    let hasMoveTag = false
+    let moveTagId = ''
+    if (body?.move?.path) {
+      moveTarget = await resolveMountedFolder(body.move.path)
+      if (!moveTarget || !folders.includes(moveTarget)) return json(res, 404, { error: '文件夹不在列表中' })
+      hasMoveTag = Object.prototype.hasOwnProperty.call(body.move, 'tagId')
+      if (hasMoveTag) {
+        if (body.move.tagId !== null && body.move.tagId !== undefined && typeof body.move.tagId !== 'string') {
+          return json(res, 400, { error: '标签参数格式不对' })
+        }
+        moveTagId = String(body.move.tagId || '').trim()
+        if (moveTagId && !(getState().folderTags || []).some((tag) => tag.id === moveTagId)) {
+          return json(res, 404, { error: '标签不存在' })
+        }
+      }
+    }
+    if (Array.isArray(body?.folders)) {
+      const resolved = []
+      for (const entry of body.folders) {
+        if (typeof entry !== 'string') continue
+        resolved.push(folders.includes(entry) ? entry : await resolveMountedFolder(entry))
+      }
+      reorderFoldersState(resolved)
+    }
+    if (moveTarget && hasMoveTag) {
+      setFolderTagState(moveTarget, moveTagId)
+    }
+    const state = getState()
+    return json(res, 200, {
+      folders: state.folders,
+      folderNames: state.folderNames || {},
+      folderTags: state.folderTags || [],
+      folderTagMap: state.folderTagMap || {},
+    })
+  }
+
+  if (routePath === 'api/folder-tags') {
+    if (method === 'GET') {
+      const state = getState()
+      return json(res, 200, {
+        folderTags: state.folderTags || [],
+        folderTagMap: state.folderTagMap || {},
+        colors: TAG_COLOR_IDS,
+      })
+    }
+    if (method === 'POST') {
+      const body = await readJson(req)
+      const name = typeof body?.name === 'string' ? body.name.trim() : ''
+      if (!name) return json(res, 400, { error: '请输入标签名称' })
+      if (body?.color !== undefined && !TAG_COLOR_IDS.includes(body.color)) {
+        return json(res, 400, { error: '不支持的标签颜色' })
+      }
+      const tag = createFolderTagState({ name, color: body?.color || 'teal' })
+      const state = getState()
+      return json(res, 200, { tag, folderTags: state.folderTags || [], folderTagMap: state.folderTagMap || {} })
+    }
+    return json(res, 405, { error: '不支持的方法' })
+  }
+
+  const folderTagMatch = /^api\/folder-tags\/([^/]+)$/.exec(routePath)
+  if (folderTagMatch) {
+    const tagId = decodeURIComponent(folderTagMatch[1])
+    if (method === 'PATCH') {
+      const body = await readJson(req)
+      try {
+        const tag = updateFolderTagState(tagId, body || {})
+        if (!tag) return json(res, 404, { error: '标签不存在' })
+        const state = getState()
+        return json(res, 200, { tag, folderTags: state.folderTags || [], folderTagMap: state.folderTagMap || {} })
+      } catch (error) {
+        return json(res, 400, { error: error.message })
+      }
+    }
+    if (method === 'DELETE') {
+      const removed = deleteFolderTagState(tagId)
+      if (!removed) return json(res, 404, { error: '标签不存在' })
+      const state = getState()
+      return json(res, 200, { ok: true, folderTags: state.folderTags || [], folderTagMap: state.folderTagMap || {} })
     }
     return json(res, 405, { error: '不支持的方法' })
   }

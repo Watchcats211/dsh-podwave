@@ -13,10 +13,12 @@ import LiveHistoryPanel from './components/LiveHistoryPanel.jsx'
 import { useThemeControl } from './lib/theme.js'
 import { fmtTime, fmtDuration, fmtDate, initialOf, shortPath } from './lib/format.js'
 import { childDirs as buildChildDirs, crumbsFor, itemsUnderDir } from './lib/tree.js'
+import { TAG_COLORS, computeFolderMove, groupFoldersByTag } from './lib/folderLayout.js'
 import { jobLabel } from './lib/jobLabel.js'
 import { stripHtml } from './lib/speaker.js'
 
 const API = '/podwave/api'
+const FOLDER_DRAG_MIME = 'application/x-podwave-folder'
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
@@ -138,6 +140,19 @@ export default function App() {
   const renameSettledRef = useRef(false)
   const [folderBatchBusy, setFolderBatchBusy] = useState(false)
   const prevDoneTxRef = useRef(null)
+  const [folderTags, setFolderTags] = useState([])
+  const [folderTagMap, setFolderTagMap] = useState({})
+  const [collapsedTags, setCollapsedTags] = useState({})
+  const [creatingTag, setCreatingTag] = useState(false)
+  const [newTagName, setNewTagName] = useState('')
+  const [newTagColor, setNewTagColor] = useState('coral')
+  const [editingTagId, setEditingTagId] = useState('')
+  const [tagDraft, setTagDraft] = useState('')
+  const tagRenameSettledRef = useRef(false)
+  const [colorPickerTagId, setColorPickerTagId] = useState('')
+  const [draggingFolder, setDraggingFolder] = useState('')
+  const draggedFolderRef = useRef('')
+  const [dropIndicator, setDropIndicator] = useState(null)
   const [progress, setProgress] = useState({})
   const [scan, setScan] = useState({ running: false })
   const [settings, setSettings] = useState({ rate: 1, volume: 0.9, lastEpisodeId: null })
@@ -816,6 +831,8 @@ export default function App() {
     setItems(data.items || [])
     setFolders(data.folders || [])
     setFolderNames(data.folderNames || {})
+    setFolderTags(data.folderTags || [])
+    setFolderTagMap(data.folderTagMap || {})
     setProgress(data.progress || {})
     setScan(data.scan || { running: false })
     return data
@@ -832,6 +849,8 @@ export default function App() {
         setSettings(state.settings)
         setFolders(state.folders || [])
         setFolderNames(state.folderNames || {})
+        setFolderTags(state.folderTags || [])
+        setFolderTagMap(state.folderTagMap || {})
         const live = await getJSON(`${API}/live/lines?since=0`).catch(() => null)
         if (!cancelled && (live?.alive || live?.windowOpen || live?.running)) {
           setLiveTapMode(Boolean(live?.running))
@@ -1776,7 +1795,9 @@ export default function App() {
   }
 
   const onDragOver = (event) => {
-    if (![...(event.dataTransfer?.types || [])].includes('Files')) return
+    if (draggedFolderRef.current) return
+    const types = [...(event.dataTransfer?.types || [])]
+    if (types.includes(FOLDER_DRAG_MIME) || !types.includes('Files')) return
     event.preventDefault()
     if (!dragging) setDragging(true)
   }
@@ -1839,6 +1860,9 @@ export default function App() {
   const onDrop = async (event) => {
     event.preventDefault()
     setDragging(false)
+    if (draggedFolderRef.current) return
+    const types = [...(event.dataTransfer?.types || [])]
+    if (types.includes(FOLDER_DRAG_MIME) || !types.includes('Files')) return
     await handleDropFiles(event.dataTransfer)
   }
 
@@ -1882,11 +1906,328 @@ export default function App() {
       setFolderView((prev) => (prev === folderPath ? '' : prev))
       if (editingFolder === folderPath) cancelRenameFolder()
       if (res?.folderNames) setFolderNames(res.folderNames)
+      if (res?.folderTags) setFolderTags(res.folderTags)
+      if (res?.folderTagMap) setFolderTagMap(res.folderTagMap)
       await loadLibrary()
       flash('已移除文件夹')
     } catch (err) {
       setError(err.message)
     }
+  }
+
+  const folderLayout = useMemo(
+    () => groupFoldersByTag(folders, folderTags, folderTagMap),
+    [folders, folderTags, folderTagMap],
+  )
+
+  const createTag = useCallback(async (event) => {
+    event?.preventDefault?.()
+    const name = newTagName.trim().slice(0, 40)
+    if (!name) {
+      flash('请输入标签名称')
+      return
+    }
+    try {
+      const res = await sendJSON(`${API}/folder-tags`, 'POST', { name, color: newTagColor })
+      setFolderTags(res.folderTags || [])
+      setFolderTagMap(res.folderTagMap || {})
+      setNewTagName('')
+      setCreatingTag(false)
+      const idx = TAG_COLORS.findIndex((c) => c.id === newTagColor)
+      setNewTagColor(TAG_COLORS[(idx + 1) % TAG_COLORS.length].id)
+      flash(`已创建标签「${name}」`)
+    } catch (err) {
+      setError(err.message)
+    }
+  }, [newTagName, newTagColor, flash])
+
+  const startRenameTag = useCallback((tag) => {
+    tagRenameSettledRef.current = false
+    setEditingTagId(tag.id)
+    setTagDraft(tag.name)
+    setColorPickerTagId('')
+  }, [])
+
+  const cancelRenameTag = useCallback(() => {
+    tagRenameSettledRef.current = true
+    setEditingTagId('')
+    setTagDraft('')
+  }, [])
+
+  const commitRenameTag = useCallback(async (tag, rawName) => {
+    if (tagRenameSettledRef.current) return
+    tagRenameSettledRef.current = true
+    setEditingTagId('')
+    setTagDraft('')
+    const trimmed = String(rawName || '').trim().slice(0, 40)
+    if (!trimmed || trimmed === tag.name) return
+    try {
+      const res = await sendJSON(`${API}/folder-tags/${encodeURIComponent(tag.id)}`, 'PATCH', { name: trimmed })
+      setFolderTags(res.folderTags || [])
+      setFolderTagMap(res.folderTagMap || {})
+      flash(`标签已重命名为「${trimmed}」`)
+    } catch (err) {
+      setError(err.message)
+    }
+  }, [flash])
+
+  const changeTagColor = useCallback(async (tagId, color) => {
+    setColorPickerTagId('')
+    setFolderTags((prev) => prev.map((t) => (t.id === tagId ? { ...t, color } : t)))
+    try {
+      const res = await sendJSON(`${API}/folder-tags/${encodeURIComponent(tagId)}`, 'PATCH', { color })
+      setFolderTags(res.folderTags || [])
+    } catch (err) {
+      await loadLibrary().catch(() => {})
+      setError(err.message)
+    }
+  }, [loadLibrary])
+
+  const deleteTag = useCallback(async (tag, memberCount) => {
+    if (memberCount > 0) {
+      const ok = await askConfirm({
+        title: '删除标签',
+        message: `删除标签「${tag.name}」？\n里面的 ${memberCount} 个文件夹会回到「未分类」，不会从媒体库移除。`,
+        confirmLabel: '删除标签',
+        danger: true,
+      })
+      if (!ok) return
+    }
+    try {
+      const res = await sendJSON(`${API}/folder-tags/${encodeURIComponent(tag.id)}`, 'DELETE')
+      setFolderTags(res.folderTags || [])
+      setFolderTagMap(res.folderTagMap || {})
+      if (colorPickerTagId === tag.id) setColorPickerTagId('')
+      if (editingTagId === tag.id) cancelRenameTag()
+      flash(`已删除标签「${tag.name}」`)
+    } catch (err) {
+      setError(err.message)
+    }
+  }, [colorPickerTagId, editingTagId, cancelRenameTag, flash])
+
+  const setDropTarget = useCallback((next) => {
+    setDropIndicator((prev) => {
+      if (prev === next) return prev
+      if (
+        prev &&
+        next &&
+        prev.type === next.type &&
+        prev.folder === next.folder &&
+        prev.position === next.position &&
+        prev.tagId === next.tagId
+      ) {
+        return prev
+      }
+      return next
+    })
+  }, [])
+
+  const clearFolderDrag = useCallback(() => {
+    draggedFolderRef.current = ''
+    setDraggingFolder('')
+    setDropIndicator(null)
+  }, [])
+
+  const applyFolderMove = useCallback(async (moveSpec) => {
+    const moved = computeFolderMove(folders, folderTagMap, moveSpec)
+    if (!moved.changed) return
+    setFolders(moved.folders)
+    setFolderTagMap(moved.folderTagMap)
+    if (moved.tagId) {
+      setCollapsedTags((prev) => (prev[moved.tagId] ? { ...prev, [moved.tagId]: false } : prev))
+    }
+    try {
+      const res = await sendJSON(`${API}/folders/order`, 'PUT', {
+        folders: moved.folders,
+        move: { path: moveSpec.folder, tagId: moved.tagId },
+      })
+      if (Array.isArray(res.folders)) setFolders(res.folders)
+      if (res.folderTagMap) setFolderTagMap(res.folderTagMap)
+      if (Array.isArray(res.folderTags)) setFolderTags(res.folderTags)
+    } catch (err) {
+      await loadLibrary().catch(() => {})
+      setError(err.message)
+    }
+  }, [folders, folderTagMap, loadLibrary])
+
+  const handleGroupDragOver = (event, target) => {
+    if (!draggedFolderRef.current) return
+    event.preventDefault()
+    event.stopPropagation()
+    event.dataTransfer.dropEffect = 'move'
+    setDropTarget(target)
+  }
+
+  const handleGroupDrop = (event, targetTagId) => {
+    if (!draggedFolderRef.current && ![...(event.dataTransfer?.types || [])].includes(FOLDER_DRAG_MIME)) return
+    event.preventDefault()
+    event.stopPropagation()
+    const source = draggedFolderRef.current || event.dataTransfer.getData(FOLDER_DRAG_MIME)
+    clearFolderDrag()
+    if (source) applyFolderMove({ folder: source, targetTagId })
+  }
+
+  const renderFolderItem = (folder, tagColor = '') => {
+    const count = folderCounts.get(folder) || 0
+    const isEditing = editingFolder === folder
+    const label = folderLabel(folder)
+    const isDropItem = dropIndicator?.type === 'folder' && dropIndicator.folder === folder
+    return (
+      <li
+        key={folder}
+        title={folder}
+        data-tag-color={tagColor || undefined}
+        draggable={!isEditing}
+        className={[
+          folderView === folder ? 'is-active' : '',
+          isEditing ? 'is-editing' : '',
+          draggingFolder === folder ? 'is-dragging' : '',
+          isDropItem ? `is-drop-${dropIndicator.position}` : '',
+        ].filter(Boolean).join(' ')}
+        role="button"
+        tabIndex={0}
+        onDragStart={(event) => {
+          if (isEditing) {
+            event.preventDefault()
+            return
+          }
+          draggedFolderRef.current = folder
+          setDraggingFolder(folder)
+          event.dataTransfer.effectAllowed = 'move'
+          event.dataTransfer.setData(FOLDER_DRAG_MIME, folder)
+          event.dataTransfer.setData('text/plain', folder)
+        }}
+        onDragOver={(event) => {
+          if (!draggedFolderRef.current || draggedFolderRef.current === folder) return
+          event.preventDefault()
+          event.stopPropagation()
+          event.dataTransfer.dropEffect = 'move'
+          const rect = event.currentTarget.getBoundingClientRect()
+          const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+          setDropTarget({ type: 'folder', folder, position })
+        }}
+        onDragLeave={(event) => {
+          if (event.currentTarget.contains(event.relatedTarget)) return
+          if (dropIndicator?.type === 'folder' && dropIndicator.folder === folder) {
+            setDropTarget(null)
+          }
+        }}
+        onDrop={(event) => {
+          if (!draggedFolderRef.current && ![...(event.dataTransfer?.types || [])].includes(FOLDER_DRAG_MIME)) return
+          event.preventDefault()
+          event.stopPropagation()
+          const source = draggedFolderRef.current || event.dataTransfer.getData(FOLDER_DRAG_MIME)
+          const rect = event.currentTarget.getBoundingClientRect()
+          const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+          clearFolderDrag()
+          if (source && source !== folder) {
+            applyFolderMove({ folder: source, targetFolder: folder, position })
+          }
+        }}
+        onDragEnd={clearFolderDrag}
+        onClick={() => {
+          if (isEditing) return
+          setDetailId(null)
+          setView('all')
+          setFilter('all')
+          setQuery('')
+          setSubDir('')
+          setFolderView((prev) => (prev === folder ? '' : folder))
+        }}
+        onKeyDown={(event) => {
+          if (isEditing) return
+          if (event.key !== 'Enter' && event.key !== ' ') return
+          event.preventDefault()
+          setDetailId(null)
+          setView('all')
+          setFilter('all')
+          setQuery('')
+          setSubDir('')
+          setFolderView((prev) => (prev === folder ? '' : folder))
+        }}
+      >
+        <span className="slot-dot" aria-hidden="true" />
+        <span className="slot-info">
+          {isEditing ? (
+            <input
+              className="folder-rename-input"
+              type="text"
+              value={folderDraft}
+              autoFocus
+              maxLength={80}
+              aria-label="重命名文件夹"
+              onFocus={(event) => event.target.select()}
+              onClick={(event) => event.stopPropagation()}
+              onChange={(event) => setFolderDraft(event.target.value)}
+              onKeyDown={(event) => {
+                event.stopPropagation()
+                if (event.nativeEvent?.isComposing || event.keyCode === 229) return
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  commitRenameFolder(folder, event.currentTarget.value)
+                } else if (event.key === 'Escape') {
+                  event.preventDefault()
+                  cancelRenameFolder()
+                }
+              }}
+              onBlur={(event) => commitRenameFolder(folder, event.currentTarget.value)}
+            />
+          ) : (
+            <span className="folder-name">{label}</span>
+          )}
+          <span className="slot-path">{count} 集</span>
+        </span>
+        {isEditing ? (
+          <span className="folder-actions">
+            <button
+              type="button"
+              className="folder-rename"
+              title="保存"
+              aria-label="保存文件夹名称"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={(event) => {
+                event.stopPropagation()
+                commitRenameFolder(folder, folderDraft)
+              }}
+            ><Icon name="check" size={13} /></button>
+            <button
+              type="button"
+              className="folder-remove"
+              title="取消"
+              aria-label="取消重命名"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={(event) => {
+                event.stopPropagation()
+                cancelRenameFolder()
+              }}
+            >×</button>
+          </span>
+        ) : (
+          <span className="folder-actions">
+            <button
+              type="button"
+              className="folder-rename"
+              title="重命名"
+              aria-label={`重命名 ${label}`}
+              onClick={(event) => {
+                event.stopPropagation()
+                startRenameFolder(folder)
+              }}
+            ><Icon name="edit" size={13} /></button>
+            <button
+              type="button"
+              className="folder-remove"
+              title="移除"
+              aria-label={`移除 ${label}`}
+              onClick={(event) => {
+                event.stopPropagation()
+                removeFolder(folder)
+              }}
+            >×</button>
+          </span>
+        )}
+      </li>
+    )
   }
 
   const transcribeFolderAll = useCallback(async () => {
@@ -1991,7 +2332,7 @@ export default function App() {
         <div className="brand">
           <span className="brand-mark"><Icon name="wave" size={16} /></span>
           <span className="brand-name">Podwave</span>
-          <span className="brand-version">0.14</span>
+          <span className="brand-version">0.15</span>
           <button className="icon-btn brand-collapse" title="收起侧边栏" onClick={toggleNav}>
             <Icon name="chevron-left" size={16} />
           </button>
@@ -2028,12 +2369,76 @@ export default function App() {
         <div className="side-section">
           <div className="side-head">
             <span>音频目录</span>
-            <button className="rack-add-btn" title="添加与管理文件夹" onClick={() => setAddOpen(true)}>
-              <Icon name="plus" size={13} />
-              <span>添加</span>
-            </button>
+            <div className="side-head-actions">
+              <button
+                type="button"
+                className={`rack-tag-btn ${creatingTag ? 'is-on' : ''}`}
+                title="新建分类标签"
+                onClick={() => {
+                  setCreatingTag((prev) => !prev)
+                  setColorPickerTagId('')
+                }}
+              >
+                <Icon name="tag" size={12} />
+                <span>标签</span>
+              </button>
+              <button className="rack-add-btn" title="添加与管理文件夹" onClick={() => setAddOpen(true)}>
+                <Icon name="plus" size={13} />
+                <span>添加</span>
+              </button>
+            </div>
           </div>
-          {folders.length === 0 ? (
+
+          {creatingTag ? (
+            <form className="tag-editor-card" onSubmit={createTag}>
+              <input
+                className="tag-editor-input"
+                type="text"
+                value={newTagName}
+                autoFocus
+                maxLength={40}
+                placeholder="标签名称，如 英语 / 科技"
+                aria-label="新标签名称"
+                onChange={(event) => setNewTagName(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent?.isComposing || event.keyCode === 229) return
+                  if (event.key === 'Escape') {
+                    event.preventDefault()
+                    setCreatingTag(false)
+                    setNewTagName('')
+                  }
+                }}
+              />
+              <div className="tag-color-row" role="radiogroup" aria-label="标签颜色">
+                {TAG_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    data-tag-color={c.id}
+                    className={`tag-swatch ${newTagColor === c.id ? 'is-selected' : ''}`}
+                    title={c.label}
+                    aria-label={c.label}
+                    aria-checked={newTagColor === c.id}
+                    role="radio"
+                    onClick={() => setNewTagColor(c.id)}
+                  />
+                ))}
+              </div>
+              <div className="tag-editor-actions">
+                <button
+                  type="button"
+                  className="mini-link"
+                  onClick={() => {
+                    setCreatingTag(false)
+                    setNewTagName('')
+                  }}
+                >取消</button>
+                <button type="submit" className="btn primary tag-create-btn">创建</button>
+              </div>
+            </form>
+          ) : null}
+
+          {folders.length === 0 && folderTags.length === 0 ? (
             <div className="side-empty-card">
               <p className="side-empty">还没有添加播客目录</p>
               <button type="button" className="btn primary side-empty-cta" onClick={() => setAddOpen(true)}>
@@ -2042,123 +2447,213 @@ export default function App() {
               </button>
             </div>
           ) : (
-            <ul className="folder-list">
-              {folders.map((folder) => {
-                const count = folderCounts.get(folder) || 0
-                const isEditing = editingFolder === folder
-                const label = folderLabel(folder)
+            <div className="folder-groups">
+              {folderLayout.groups.map(({ tag, folders: groupFolders }) => {
+                const isCollapsed = Boolean(collapsedTags[tag.id])
+                const isEditingTag = editingTagId === tag.id
+                const isDropTarget = dropIndicator?.type === 'tag' && dropIndicator.tagId === tag.id
                 return (
-                  <li
-                    key={folder}
-                    title={folder}
-                    className={`${folderView === folder ? 'is-active' : ''} ${isEditing ? 'is-editing' : ''}`}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => {
-                      if (isEditing) return
-                      setDetailId(null)
-                      setView('all')
-                      setFilter('all')
-                      setQuery('')
-                      setSubDir('')
-                      setFolderView((prev) => (prev === folder ? '' : folder))
-                    }}
-                    onKeyDown={(event) => {
-                      if (isEditing) return
-                      if (event.key !== 'Enter' && event.key !== ' ') return
-                      event.preventDefault()
-                      setDetailId(null)
-                      setView('all')
-                      setFilter('all')
-                      setQuery('')
-                      setSubDir('')
-                      setFolderView((prev) => (prev === folder ? '' : folder))
-                    }}
+                  <section
+                    key={tag.id}
+                    data-tag-color={tag.color}
+                    className={`tag-group ${isCollapsed ? 'is-collapsed' : ''} ${isDropTarget ? 'is-drop-target' : ''}`}
                   >
-                    <span className="slot-dot" aria-hidden="true" />
-                    <span className="slot-info">
-                      {isEditing ? (
+                    <div
+                      className="tag-head"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        if (isEditingTag) return
+                        setCollapsedTags((prev) => ({ ...prev, [tag.id]: !prev[tag.id] }))
+                      }}
+                      onKeyDown={(event) => {
+                        if (isEditingTag) return
+                        if (event.key !== 'Enter' && event.key !== ' ') return
+                        event.preventDefault()
+                        setCollapsedTags((prev) => ({ ...prev, [tag.id]: !prev[tag.id] }))
+                      }}
+                      onDragOver={(event) => handleGroupDragOver(event, { type: 'tag', tagId: tag.id })}
+                      onDragLeave={(event) => {
+                        if (event.currentTarget.contains(event.relatedTarget)) return
+                        if (dropIndicator?.type === 'tag' && dropIndicator.tagId === tag.id) setDropTarget(null)
+                      }}
+                      onDrop={(event) => handleGroupDrop(event, tag.id)}
+                    >
+                      <span className="tag-chevron" aria-hidden="true">
+                        <Icon name="chevron-right" size={12} />
+                      </span>
+                      <span className="tag-dot" aria-hidden="true" />
+                      {isEditingTag ? (
                         <input
-                          className="folder-rename-input"
+                          className="tag-rename-input"
                           type="text"
-                          value={folderDraft}
+                          value={tagDraft}
                           autoFocus
-                          maxLength={80}
-                          aria-label="重命名文件夹"
+                          maxLength={40}
+                          aria-label="重命名标签"
                           onFocus={(event) => event.target.select()}
                           onClick={(event) => event.stopPropagation()}
-                          onChange={(event) => setFolderDraft(event.target.value)}
+                          onChange={(event) => setTagDraft(event.target.value)}
                           onKeyDown={(event) => {
                             event.stopPropagation()
                             if (event.nativeEvent?.isComposing || event.keyCode === 229) return
                             if (event.key === 'Enter') {
                               event.preventDefault()
-                              commitRenameFolder(folder, event.currentTarget.value)
+                              commitRenameTag(tag, event.currentTarget.value)
                             } else if (event.key === 'Escape') {
                               event.preventDefault()
-                              cancelRenameFolder()
+                              cancelRenameTag()
                             }
                           }}
-                          onBlur={(event) => commitRenameFolder(folder, event.currentTarget.value)}
+                          onBlur={(event) => commitRenameTag(tag, event.currentTarget.value)}
                         />
                       ) : (
-                        <span className="folder-name">{label}</span>
+                        <>
+                          <span className="tag-title">{tag.name}</span>
+                          <span className="tag-count">{groupFolders.length}</span>
+                        </>
                       )}
-                      <span className="slot-path">{count} 集</span>
-                    </span>
-                    {isEditing ? (
-                      <span className="folder-actions">
-                        <button
-                          type="button"
-                          className="folder-rename"
-                          title="保存"
-                          aria-label="保存文件夹名称"
-                          onMouseDown={(event) => event.preventDefault()}
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            commitRenameFolder(folder, folderDraft)
+                      {isEditingTag ? (
+                        <span className="tag-actions">
+                          <button
+                            type="button"
+                            className="folder-rename"
+                            title="保存"
+                            aria-label="保存标签名称"
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              commitRenameTag(tag, tagDraft)
+                            }}
+                          ><Icon name="check" size={12} /></button>
+                          <button
+                            type="button"
+                            className="folder-remove"
+                            title="取消"
+                            aria-label="取消重命名标签"
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              cancelRenameTag()
+                            }}
+                          >×</button>
+                        </span>
+                      ) : (
+                        <span className="tag-actions">
+                          <button
+                            type="button"
+                            className="tag-color-btn"
+                            title="更换颜色"
+                            aria-label={`更换「${tag.name}」标签颜色`}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              setColorPickerTagId((prev) => (prev === tag.id ? '' : tag.id))
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="folder-rename"
+                            title="重命名标签"
+                            aria-label={`重命名标签 ${tag.name}`}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              startRenameTag(tag)
+                            }}
+                          ><Icon name="edit" size={12} /></button>
+                          <button
+                            type="button"
+                            className="folder-remove"
+                            title="删除标签"
+                            aria-label={`删除标签 ${tag.name}`}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              deleteTag(tag, groupFolders.length)
+                            }}
+                          >×</button>
+                        </span>
+                      )}
+                    </div>
+
+                    {colorPickerTagId === tag.id ? (
+                      <div className="tag-color-popover" role="radiogroup" aria-label={`选择「${tag.name}」颜色`}>
+                        {TAG_COLORS.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            data-tag-color={c.id}
+                            className={`tag-swatch ${tag.color === c.id ? 'is-selected' : ''}`}
+                            title={c.label}
+                            aria-label={c.label}
+                            aria-checked={tag.color === c.id}
+                            role="radio"
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              changeTagColor(tag.id, c.id)
+                            }}
+                          />
+                        ))}
+                      </div>
+                    ) : null}
+
+                    {!isCollapsed ? (
+                      groupFolders.length > 0 ? (
+                        <ul className="folder-list">
+                          {groupFolders.map((folder) => renderFolderItem(folder, tag.color))}
+                        </ul>
+                      ) : (
+                        <div
+                          className={`tag-empty-drop ${isDropTarget ? 'is-drop-target' : ''}`}
+                          onDragOver={(event) => handleGroupDragOver(event, { type: 'tag', tagId: tag.id })}
+                          onDragLeave={(event) => {
+                            if (event.currentTarget.contains(event.relatedTarget)) return
+                            if (dropIndicator?.type === 'tag' && dropIndicator.tagId === tag.id) setDropTarget(null)
                           }}
-                        ><Icon name="check" size={13} /></button>
-                        <button
-                          type="button"
-                          className="folder-remove"
-                          title="取消"
-                          aria-label="取消重命名"
-                          onMouseDown={(event) => event.preventDefault()}
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            cancelRenameFolder()
-                          }}
-                        >×</button>
-                      </span>
-                    ) : (
-                      <span className="folder-actions">
-                        <button
-                          type="button"
-                          className="folder-rename"
-                          title="重命名"
-                          aria-label={`重命名 ${label}`}
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            startRenameFolder(folder)
-                          }}
-                        ><Icon name="edit" size={13} /></button>
-                        <button
-                          type="button"
-                          className="folder-remove"
-                          title="移除"
-                          aria-label={`移除 ${label}`}
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            removeFolder(folder)
-                          }}
-                        >×</button>
-                      </span>
-                    )}
-                  </li>
+                          onDrop={(event) => handleGroupDrop(event, tag.id)}
+                        >
+                          拖动文件夹到这里分类
+                        </div>
+                      )
+                    ) : null}
+                  </section>
                 )
               })}
-            </ul>
+
+              {folderTags.length === 0 ? (
+                <ul className="folder-list">
+                  {folderLayout.ungrouped.map((folder) => renderFolderItem(folder, ''))}
+                </ul>
+              ) : folderLayout.ungrouped.length > 0 ? (
+                <section className="ungrouped-section">
+                  <div
+                    className={`ungrouped-head ${dropIndicator?.type === 'ungrouped' ? 'is-drop-target' : ''}`}
+                    onDragOver={(event) => handleGroupDragOver(event, { type: 'ungrouped' })}
+                    onDragLeave={(event) => {
+                      if (event.currentTarget.contains(event.relatedTarget)) return
+                      if (dropIndicator?.type === 'ungrouped') setDropTarget(null)
+                    }}
+                    onDrop={(event) => handleGroupDrop(event, '')}
+                  >
+                    <span>未分类</span>
+                    <span className="tag-count">{folderLayout.ungrouped.length}</span>
+                  </div>
+                  <ul className="folder-list">
+                    {folderLayout.ungrouped.map((folder) => renderFolderItem(folder, ''))}
+                  </ul>
+                </section>
+              ) : draggingFolder && folderTagMap[draggingFolder] ? (
+                <div
+                  className={`ungrouped-drop-zone ${dropIndicator?.type === 'ungrouped' ? 'is-drop-target' : ''}`}
+                  onDragOver={(event) => handleGroupDragOver(event, { type: 'ungrouped' })}
+                  onDragLeave={(event) => {
+                    if (event.currentTarget.contains(event.relatedTarget)) return
+                    if (dropIndicator?.type === 'ungrouped') setDropTarget(null)
+                  }}
+                  onDrop={(event) => handleGroupDrop(event, '')}
+                >
+                  拖到这里移出标签（未分类）
+                </div>
+              ) : null}
+            </div>
           )}
         </div>
 
