@@ -1778,8 +1778,8 @@ export async function startTranscription(episode, { force = false, resume = fals
   const workRoot = useRealtime ? path.join(WORK_DIR, `${episode.id}-rt`) : path.join(WORK_DIR, episode.id)
 
   const existing = await readTranscript(episode.id)
-  // 实时跟播可能只跑了一半（partial），下次播放要接着补，不能因为「已经有字幕」就当成完成。
-  const halfDone = useRealtime && existing && existing.partial
+  // 实时跟播可能只跑了一半（partial），批量/手动整集转写也不能因为「已经有字幕」就跳过。
+  const halfDone = Boolean(existing && existing.partial)
   if (existing && !force && !resume && !halfDone) return { status: 'done', lines: existing.lines.length }
 
   const resumeWork = Boolean(resume || (useRealtime && halfDone)) && fs.existsSync(path.join(workRoot, 'results'))
@@ -1802,15 +1802,16 @@ export async function startTranscription(episode, { force = false, resume = fals
   return { status: 'queued' }
 }
 
-export async function enqueueBatch(episodes) {
+export async function enqueueBatch(episodes, { force = false } = {}) {
   const result = { queued: 0, skipped: 0, errors: [] }
   for (const episode of episodes) {
     try {
-      const state = await startTranscription(episode, {})
+      const state = await startTranscription(episode, { force })
       if (state.status === 'queued') result.queued += 1
       else result.skipped += 1
     } catch (error) {
       result.errors.push({ id: episode.id, error: error.message || String(error) })
+      if (error?.status === 400 || error?.status === 409 || error?.status === 503) break
     }
   }
   return result

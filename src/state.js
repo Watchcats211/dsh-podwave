@@ -12,6 +12,7 @@ const STATE_FILE = path.join(DATA_DIR, 'state.json')
 
 const DEFAULT_STATE = {
   folders: [],
+  folderNames: {},
   progress: {},
   favorites: [],
   hidden: [],
@@ -22,6 +23,17 @@ let state = structuredClone(DEFAULT_STATE)
 let saveTimer = null
 let saveChain = Promise.resolve()
 
+function sanitizeFolderNames(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const cleaned = {}
+  for (const [folder, value] of Object.entries(raw)) {
+    if (typeof value !== 'string') continue
+    const trimmed = value.trim().slice(0, 80)
+    if (trimmed) cleaned[folder] = trimmed
+  }
+  return cleaned
+}
+
 export async function initState() {
   await fsp.mkdir(DATA_DIR, { recursive: true })
   await fsp.mkdir(COVERS_DIR, { recursive: true })
@@ -31,6 +43,7 @@ export async function initState() {
     state = {
       ...structuredClone(DEFAULT_STATE),
       ...parsed,
+      folderNames: sanitizeFolderNames(parsed.folderNames),
       settings: { ...DEFAULT_STATE.settings, ...(parsed.settings || {}) },
     }
   } catch {
@@ -94,7 +107,22 @@ export function addFolderState(folder) {
 
 export function removeFolderState(folder) {
   state.folders = state.folders.filter((entry) => entry !== folder)
+  if (state.folderNames && Object.prototype.hasOwnProperty.call(state.folderNames, folder)) {
+    const nextNames = { ...state.folderNames }
+    delete nextNames[folder]
+    state.folderNames = nextNames
+  }
   scheduleSave()
+}
+
+export function setFolderNameState(folder, name) {
+  const cleaned = String(name || '').trim().slice(0, 80)
+  const next = { ...(state.folderNames || {}) }
+  if (!cleaned) delete next[folder]
+  else next[folder] = cleaned
+  state.folderNames = next
+  scheduleSave()
+  return cleaned
 }
 
 export function removeProgressFor(predicate) {

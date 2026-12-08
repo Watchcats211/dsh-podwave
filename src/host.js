@@ -17,6 +17,7 @@ import {
   initState,
   removeFolderState,
   removeProgressFor,
+  setFolderNameState,
   setProgress,
   setSettings,
 } from './state.js'
@@ -215,6 +216,7 @@ export function refreshWatchers() {
     try {
       const watcher = fs.watch(folder, { recursive: true }, () => scheduleRescan())
       watcher.on('error', () => {})
+      if (watcher.unref) watcher.unref()
       watchers.set(folder, watcher)
     } catch { /* fs.watch 在部分平台或网络盘不可用 */ }
   }
@@ -668,7 +670,7 @@ async function route(ctx, req, res) {
   }
   if (method === 'GET' && routePath === 'api/state') {
     const state = getState()
-    return json(res, 200, { folders: state.folders, settings: state.settings })
+    return json(res, 200, { folders: state.folders, folderNames: state.folderNames || {}, settings: state.settings })
   }
   if (method === 'GET' && routePath === 'api/episodes') {
     const state = getState()
@@ -700,6 +702,7 @@ async function route(ctx, req, res) {
         })
         .sort((a, b) => (b.mtime || 0) - (a.mtime || 0)),
       folders: state.folders,
+      folderNames: state.folderNames || {},
       progress: state.progress,
       scan: getScanState(),
     })
@@ -990,8 +993,9 @@ async function route(ctx, req, res) {
   }
 
   if (routePath === 'api/folders/suggestions' && method === 'GET') {
-    const folders = getState().folders || []
-    const rootOf = new Map()
+    const state = getState()
+    const folders = state.folders || []
+    const folderNames = state.folderNames || {}
     const sortedRoots = [...folders].sort((a, b) => b.length - a.length)
     const counts = new Map(folders.map((f) => [f, 0]))
     for (const { file } of getEpisodePaths()) {
@@ -1004,7 +1008,8 @@ async function route(ctx, req, res) {
       folders: folders.map((folder) => ({
         path: folder,
         displayPath: displayPath(folder),
-        name: path.basename(folder) || folder,
+        name: folderNames[folder] || path.basename(folder) || folder,
+        customName: folderNames[folder] || '',
         count: counts.get(folder) || 0,
       })),
     })
@@ -1016,6 +1021,21 @@ async function route(ctx, req, res) {
   }
 
   if (routePath === 'api/folders') {
+    const resolveMountedFolder = async (rawPath) => {
+      const folders = getState().folders || []
+      const input = typeof rawPath === 'string' ? rawPath.trim() : ''
+      if (!input) return ''
+      if (folders.includes(input)) return input
+      const expanded = expandHome(input)
+      if (folders.includes(expanded)) return expanded
+      try {
+        const real = await realpath(expanded)
+        if (folders.includes(real)) return real
+      } catch {
+        /* 目录可能已从硬盘删除，按展开路径兜底 */
+      }
+      return expanded
+    }
     if (method === 'POST') {
       const body = await readJson(req)
       const folder = await addFolder(body?.path)
@@ -1023,14 +1043,24 @@ async function route(ctx, req, res) {
       scanLibrary()
         .then(() => refreshWatchers())
         .catch((error) => console.error('[dsh-podwave] scan failed:', error.message))
-      return json(res, 200, { folder, folders: getState().folders })
+      return json(res, 200, { folder, folders: getState().folders, folderNames: getState().folderNames || {} })
+    }
+    if (method === 'PATCH') {
+      const body = await readJson(req)
+      const folders = getState().folders || []
+      const target = await resolveMountedFolder(body?.path)
+      if (!target) return json(res, 400, { error: '缺少文件夹路径' })
+      if (!folders.includes(target)) return json(res, 404, { error: '文件夹不在列表中' })
+      if (typeof body?.name !== 'string') return json(res, 400, { error: '缺少文件夹名称' })
+      const name = setFolderNameState(target, body.name)
+      return json(res, 200, { path: target, name, folderNames: getState().folderNames || {} })
     }
     if (method === 'DELETE') {
       const body = await readJson(req)
       const input = body?.path || url.searchParams.get('path')
-      const target = expandHome(input)
+      const folders = getState().folders || []
+      const target = await resolveMountedFolder(input)
       if (!target) return json(res, 400, { error: '缺少文件夹路径' })
-      const folders = getState().folders
       const next = folders.filter((folder) => folder !== target)
       if (next.length === folders.length) return json(res, 404, { error: '文件夹不在列表中' })
       const removed = forgetEpisodesUnder(target)
@@ -1039,7 +1069,7 @@ async function route(ctx, req, res) {
       scanLibrary()
         .then(() => refreshWatchers())
         .catch((error) => console.error('[dsh-podwave] scan failed:', error.message))
-      return json(res, 200, { folders: next })
+      return json(res, 200, { folders: next, folderNames: getState().folderNames || {} })
     }
     return json(res, 405, { error: '不支持的方法' })
   }
@@ -1186,9 +1216,10 @@ async function route(ctx, req, res) {
   if (routePath === 'api/transcribe/batch' && method === 'POST') {
     const body = await readJson(req)
     const ids = Array.isArray(body?.ids) ? body.ids.map((id) => String(id)) : []
+    const force = Boolean(body?.force)
     const episodes = ids.map((id) => getEpisode(id)).filter(Boolean)
     if (!episodes.length) return json(res, 400, { error: '没有可转写的单集' })
-    const result = await enqueueBatch(episodes)
+    const result = await enqueueBatch(episodes, { force })
     return json(res, 200, result)
   }
 

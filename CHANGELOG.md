@@ -1,3 +1,12 @@
+## 0.14.0 — 2026-12-08
+
+新增「侧边栏文件夹重命名」与「文件夹内一键全部听写」。
+
+- **侧边栏文件夹内联重命名**：点击侧边栏文件夹右侧编辑图标即可改名（仅保存在 Podwave `state.json` 的 `folderNames` 显示别名，绝不动硬盘上的实际目录）；支持回车/失焦保存、Esc 取消、输入法组合键防护、留空恢复默认名称；重命名结果同步显示在侧边栏、主区标题、面包屑和文件夹管理弹窗，移除文件夹时自动清理别名。
+- **文件夹「全部听写」按钮**：点进侧边栏文件夹或任意子目录后，目录面包屑条右侧展示待听写统计与「全部听写」按钮，覆盖当前目录及其所有子目录下的音频；自动跳过已完成或已在队列中的单集，补全实时跟播留下的半截（`partial`）字幕；全部已完成时支持确认后覆盖重听（`force`）；排队后自动展开任务面板并随单集完成实时刷新列表字幕标记。
+- **后端接口增强**：新增 `PATCH /api/folders`（支持 `~` 与软链接路径归一化）、`GET /api/state` / `GET /api/episodes` / `GET /api/folders/suggestions` 透出 `folderNames`；`POST /api/transcribe/batch` 支持 `force` 参数；`enqueueBatch` 在 400/409/503 配置缺失错误时快速失败；`refreshWatchers` 对 `fs.watch` 句柄执行 `unref()` 避免挂起测试与退出流程。
+- **测试**：新增 `test/batch-transcribe.test.mjs`，补充 `test/folder-manager.test.mjs`、`test/client-tree.test.mjs`、`test/client-smoke.test.mjs` 用例；测试总数 232，229 通过 / 0 失败 / 3 跳过。
+
 ## 0.13.1 — 2026-12-03
 
 修「重新翻译」按钮点了没反应。

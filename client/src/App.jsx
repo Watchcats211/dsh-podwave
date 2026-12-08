@@ -12,7 +12,7 @@ import XyzPanel from './components/XyzPanel.jsx'
 import LiveHistoryPanel from './components/LiveHistoryPanel.jsx'
 import { useThemeControl } from './lib/theme.js'
 import { fmtTime, fmtDuration, fmtDate, initialOf, shortPath } from './lib/format.js'
-import { childDirs as buildChildDirs, crumbsFor } from './lib/tree.js'
+import { childDirs as buildChildDirs, crumbsFor, itemsUnderDir } from './lib/tree.js'
 import { jobLabel } from './lib/jobLabel.js'
 import { stripHtml } from './lib/speaker.js'
 
@@ -132,6 +132,12 @@ export default function App() {
   const { mode: themeMode, setMode: setThemeMode } = useThemeControl()
   const [items, setItems] = useState([])
   const [folders, setFolders] = useState([])
+  const [folderNames, setFolderNames] = useState({})
+  const [editingFolder, setEditingFolder] = useState('')
+  const [folderDraft, setFolderDraft] = useState('')
+  const renameSettledRef = useRef(false)
+  const [folderBatchBusy, setFolderBatchBusy] = useState(false)
+  const prevDoneTxRef = useRef(null)
   const [progress, setProgress] = useState({})
   const [scan, setScan] = useState({ running: false })
   const [settings, setSettings] = useState({ rate: 1, volume: 0.9, lastEpisodeId: null })
@@ -809,6 +815,7 @@ export default function App() {
     const data = await getJSON(`${API}/episodes`)
     setItems(data.items || [])
     setFolders(data.folders || [])
+    setFolderNames(data.folderNames || {})
     setProgress(data.progress || {})
     setScan(data.scan || { running: false })
     return data
@@ -824,6 +831,7 @@ export default function App() {
         if (cancelled) return
         setSettings(state.settings)
         setFolders(state.folders || [])
+        setFolderNames(state.folderNames || {})
         const live = await getJSON(`${API}/live/lines?since=0`).catch(() => null)
         if (!cancelled && (live?.alive || live?.windowOpen || live?.running)) {
           setLiveTapMode(Boolean(live?.running))
@@ -990,9 +998,18 @@ export default function App() {
     return () => { cancelled = true; clearInterval(timer) }
   }, [trJob.status, trTarget, flash])
 
+  const activeJobs = useMemo(() => jobs.filter((job) => job.status === 'queued' || job.status === 'running'), [jobs])
+  const hasActiveJobs = activeJobs.length > 0
+
+  const refreshJobs = useCallback(async () => {
+    const data = await getJSON(`${API}/jobs`)
+    setJobs(data.items || [])
+    return data.items || []
+  }, [])
+
   useEffect(() => {
     let cancelled = false
-    const refresh = async () => {
+    const sync = async () => {
       try {
         const data = await getJSON(`${API}/jobs`)
         if (!cancelled) setJobs(data.items || [])
@@ -1000,10 +1017,32 @@ export default function App() {
         /* 忽略轮询错误 */
       }
     }
-    refresh()
-    const timer = setInterval(refresh, jobsOpen ? 2500 : 20000)
+    sync()
+    const timer = setInterval(sync, jobsOpen || hasActiveJobs ? 2500 : 20000)
     return () => { cancelled = true; clearInterval(timer) }
-  }, [jobsOpen])
+  }, [jobsOpen, hasActiveJobs])
+
+  // 队列里有转写任务新完成时刷新列表，让「字幕」标记和未听写数量及时更新。
+  useEffect(() => {
+    const doneKeys = new Set(
+      jobs
+        .filter((job) => job.type === 'transcribe' && job.status === 'done')
+        .map((job) => `${job.key}:${job.finishedAt || ''}`),
+    )
+    if (prevDoneTxRef.current === null) {
+      prevDoneTxRef.current = doneKeys
+      return
+    }
+    let hasNewDone = false
+    for (const key of doneKeys) {
+      if (!prevDoneTxRef.current.has(key)) {
+        hasNewDone = true
+        break
+      }
+    }
+    prevDoneTxRef.current = doneKeys
+    if (hasNewDone) loadLibrary().catch(() => {})
+  }, [jobs, loadLibrary])
 
   const saveProgress = useCallback((id, pos, dur, immediate = false) => {
     if (!id) return
@@ -1106,18 +1145,28 @@ export default function App() {
     setJobs(data.items || [])
   }, [flash])
 
-  const submitBatch = useCallback(async (ids) => {
+  const submitBatch = useCallback(async (ids, { force = false, openJobs = false } = {}) => {
     const unique = [...new Set(ids)]
-    if (!unique.length) return
+    if (!unique.length) return null
     try {
-      const res = await sendJSON(`${API}/transcribe/batch`, 'POST', { ids: unique })
-      flash(`已排队 ${res.queued} 集${res.skipped ? `，跳过 ${res.skipped} 集` : ''}${res.errors?.length ? `，失败 ${res.errors.length} 集` : ''}`)
+      const res = await sendJSON(`${API}/transcribe/batch`, 'POST', force ? { ids: unique, force: true } : { ids: unique })
+      await refreshJobs().catch(() => {})
+      if (res.queued > 0 && openJobs) setJobsOpen(true)
+      if (res.queued === 0 && res.errors?.length) {
+        const reason = res.errors[0]?.error || '转写启动失败'
+        setError(reason)
+        flash(reason)
+      } else {
+        flash(`已排队 ${res.queued} 集${res.skipped ? `，跳过 ${res.skipped} 集` : ''}${res.errors?.length ? `，失败 ${res.errors.length} 集` : ''}`)
+      }
       setSelected([])
       setBatchMode(false)
+      return res
     } catch (err) {
       flash(err.message)
+      return null
     }
-  }, [flash])
+  }, [flash, refreshJobs])
 
   const toggleSelected = useCallback((id) => {
     setSelected((prev) => (prev.includes(id) ? prev.filter((value) => value !== id) : [...prev, id]))
@@ -1328,8 +1377,7 @@ export default function App() {
     })
   }, [ordered, query, view, filter, progress, folderView, currentRel])
 
-  const activeJobs = useMemo(() => jobs.filter((job) => job.status === 'queued' || job.status === 'running'), [jobs])
-  const unTranscribed = useMemo(() => visible.filter((item) => !item.hasTranscript), [visible])
+  const unTranscribed = useMemo(() => visible.filter((item) => !item.hasTranscript || item.partialTranscript), [visible])
 
   const inProgressItems = useMemo(() => {
     return items
@@ -1346,14 +1394,16 @@ export default function App() {
   const totalSeconds = useMemo(() => items.reduce((sum, item) => sum + (item.duration || 0), 0), [items])
   const totalHours = Math.round((totalSeconds / 3600) * 10) / 10
 
+  const folderLabel = useCallback((folder) => (folder && folderNames[folder]) || shortPath(folder), [folderNames])
+
   // 面包屑：根文件夹 → 逐层子目录，点任意一段跳回去。
   const crumbs = useMemo(
-    () => (folderView ? crumbsFor(shortPath(folderView), currentRel) : []),
-    [folderView, currentRel],
+    () => (folderView ? crumbsFor(folderLabel(folderView), currentRel) : []),
+    [folderView, folderLabel, currentRel],
   )
 
   const viewTitle = folderView
-    ? crumbs.length > 1 ? crumbs[crumbs.length - 1].label : shortPath(folderView)
+    ? crumbs.length > 1 ? crumbs[crumbs.length - 1].label : folderLabel(folderView)
     : view === 'inprogress'
       ? '继续收听'
       : view === 'finished'
@@ -1363,6 +1413,23 @@ export default function App() {
           : view === 'live'
             ? '实时记录'
             : '全部单集'
+
+  const activeTranscribeIds = useMemo(
+    () => new Set(activeJobs.filter((job) => job.type === 'transcribe').map((job) => job.episodeId)),
+    [activeJobs],
+  )
+  const folderScopeItems = useMemo(
+    () => (folderView ? itemsUnderDir(dirItems, currentRel) : []),
+    [folderView, dirItems, currentRel],
+  )
+  const folderActiveItems = useMemo(
+    () => folderScopeItems.filter((item) => activeTranscribeIds.has(item.id)),
+    [folderScopeItems, activeTranscribeIds],
+  )
+  const folderPendingItems = useMemo(
+    () => folderScopeItems.filter((item) => (!item.hasTranscript || item.partialTranscript) && !activeTranscribeIds.has(item.id)),
+    [folderScopeItems, activeTranscribeIds],
+  )
   const detailItem = detailId ? (items.find((item) => item.id === detailId) || (current?.id === detailId ? current : null)) : null
   const subline = loading
     ? '正在读取媒体库…'
@@ -1775,17 +1842,102 @@ export default function App() {
     await handleDropFiles(event.dataTransfer)
   }
 
+  const startRenameFolder = useCallback((folder) => {
+    renameSettledRef.current = false
+    setEditingFolder(folder)
+    setFolderDraft(folderNames[folder] || shortPath(folder))
+  }, [folderNames])
+
+  const cancelRenameFolder = useCallback(() => {
+    renameSettledRef.current = true
+    setEditingFolder('')
+    setFolderDraft('')
+  }, [])
+
+  const commitRenameFolder = useCallback(async (folder, rawName) => {
+    if (renameSettledRef.current) return
+    renameSettledRef.current = true
+    setEditingFolder('')
+    setFolderDraft('')
+    const trimmed = String(rawName || '').trim().slice(0, 80)
+    const currentCustom = folderNames[folder] || ''
+    const defaultLabel = shortPath(folder)
+    if ((!currentCustom && trimmed === defaultLabel) || (currentCustom && trimmed === currentCustom) || (!currentCustom && !trimmed)) {
+      return
+    }
+    const nextName = trimmed === defaultLabel ? '' : trimmed
+    try {
+      const res = await sendJSON(`${API}/folders`, 'PATCH', { path: folder, name: nextName })
+      setFolderNames(res.folderNames || {})
+      flash(nextName ? `已重命名为「${nextName}」` : '已恢复默认文件夹名称')
+    } catch (err) {
+      setError(err.message)
+    }
+  }, [folderNames, flash])
+
   const removeFolder = async (folderPath, opts = {}) => {
     if (!opts?.skipConfirm && !(await askConfirm({ title: '移除文件夹', message: `从媒体库移除这个文件夹？\n${folderPath}\n\n不会删除你的文件。`, confirmLabel: '移除' }))) return
     try {
-      await sendJSON(`${API}/folders`, 'DELETE', { path: folderPath })
+      const res = await sendJSON(`${API}/folders`, 'DELETE', { path: folderPath })
       setFolderView((prev) => (prev === folderPath ? '' : prev))
+      if (editingFolder === folderPath) cancelRenameFolder()
+      if (res?.folderNames) setFolderNames(res.folderNames)
       await loadLibrary()
       flash('已移除文件夹')
     } catch (err) {
       setError(err.message)
     }
   }
+
+  const transcribeFolderAll = useCallback(async () => {
+    if (!folderView || folderBatchBusy) return
+    if (!folderScopeItems.length) {
+      flash('这个文件夹里还没有可听写的音频')
+      return
+    }
+    const cloud = (txSettings?.provider || 'api') === 'api'
+    const costTip = cloud ? '走云端语音识别，按音频时长计费。' : '走本地模型转写，不花钱但会占用 CPU/GPU。'
+    if (folderPendingItems.length > 0) {
+      const skippedCount = folderScopeItems.length - folderPendingItems.length
+      const lines = [`将「${viewTitle}」下还没听写的 ${folderPendingItems.length} 集加入转写队列？`]
+      if (skippedCount > 0) lines.push(`已有字幕或已在队列中的 ${skippedCount} 集会自动跳过。`)
+      lines.push('', costTip)
+      const ok = await askConfirm({
+        title: '全部听写',
+        message: lines.join('\n'),
+        confirmLabel: `开始听写（${folderPendingItems.length} 集）`,
+      })
+      if (!ok) return
+      setFolderBatchBusy(true)
+      try {
+        await submitBatch(folderPendingItems.map((item) => item.id), { openJobs: true })
+      } finally {
+        setFolderBatchBusy(false)
+      }
+      return
+    }
+    if (folderActiveItems.length > 0) {
+      setJobsOpen(true)
+      flash(`这个文件夹有 ${folderActiveItems.length} 集正在听写队列中`)
+      return
+    }
+    const ok = await askConfirm({
+      title: '全部重新听写',
+      message: [
+        `「${viewTitle}」下的 ${folderScopeItems.length} 集都已经有字幕了。要全部覆盖重新听写吗？`,
+        '',
+        costTip,
+      ].join('\n'),
+      confirmLabel: `全部重听（${folderScopeItems.length} 集）`,
+    })
+    if (!ok) return
+    setFolderBatchBusy(true)
+    try {
+      await submitBatch(folderScopeItems.map((item) => item.id), { force: true, openJobs: true })
+    } finally {
+      setFolderBatchBusy(false)
+    }
+  }, [folderView, folderBatchBusy, folderScopeItems, folderPendingItems, folderActiveItems, viewTitle, txSettings, submitBatch, flash])
 
   useEffect(() => {
     const onKey = (event) => {
@@ -1839,7 +1991,7 @@ export default function App() {
         <div className="brand">
           <span className="brand-mark"><Icon name="wave" size={16} /></span>
           <span className="brand-name">Podwave</span>
-          <span className="brand-version">0.13</span>
+          <span className="brand-version">0.14</span>
           <button className="icon-btn brand-collapse" title="收起侧边栏" onClick={toggleNav}>
             <Icon name="chevron-left" size={16} />
           </button>
@@ -1893,14 +2045,17 @@ export default function App() {
             <ul className="folder-list">
               {folders.map((folder) => {
                 const count = folderCounts.get(folder) || 0
+                const isEditing = editingFolder === folder
+                const label = folderLabel(folder)
                 return (
                   <li
                     key={folder}
                     title={folder}
-                    className={folderView === folder ? 'is-active' : ''}
+                    className={`${folderView === folder ? 'is-active' : ''} ${isEditing ? 'is-editing' : ''}`}
                     role="button"
                     tabIndex={0}
                     onClick={() => {
+                      if (isEditing) return
                       setDetailId(null)
                       setView('all')
                       setFilter('all')
@@ -1909,6 +2064,7 @@ export default function App() {
                       setFolderView((prev) => (prev === folder ? '' : folder))
                     }}
                     onKeyDown={(event) => {
+                      if (isEditing) return
                       if (event.key !== 'Enter' && event.key !== ' ') return
                       event.preventDefault()
                       setDetailId(null)
@@ -1921,17 +2077,84 @@ export default function App() {
                   >
                     <span className="slot-dot" aria-hidden="true" />
                     <span className="slot-info">
-                      <span className="folder-name">{shortPath(folder)}</span>
+                      {isEditing ? (
+                        <input
+                          className="folder-rename-input"
+                          type="text"
+                          value={folderDraft}
+                          autoFocus
+                          maxLength={80}
+                          aria-label="重命名文件夹"
+                          onFocus={(event) => event.target.select()}
+                          onClick={(event) => event.stopPropagation()}
+                          onChange={(event) => setFolderDraft(event.target.value)}
+                          onKeyDown={(event) => {
+                            event.stopPropagation()
+                            if (event.nativeEvent?.isComposing || event.keyCode === 229) return
+                            if (event.key === 'Enter') {
+                              event.preventDefault()
+                              commitRenameFolder(folder, event.currentTarget.value)
+                            } else if (event.key === 'Escape') {
+                              event.preventDefault()
+                              cancelRenameFolder()
+                            }
+                          }}
+                          onBlur={(event) => commitRenameFolder(folder, event.currentTarget.value)}
+                        />
+                      ) : (
+                        <span className="folder-name">{label}</span>
+                      )}
                       <span className="slot-path">{count} 集</span>
                     </span>
-                    <button
-                      className="folder-remove"
-                      title="移除"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        removeFolder(folder)
-                      }}
-                    >×</button>
+                    {isEditing ? (
+                      <span className="folder-actions">
+                        <button
+                          type="button"
+                          className="folder-rename"
+                          title="保存"
+                          aria-label="保存文件夹名称"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            commitRenameFolder(folder, folderDraft)
+                          }}
+                        ><Icon name="check" size={13} /></button>
+                        <button
+                          type="button"
+                          className="folder-remove"
+                          title="取消"
+                          aria-label="取消重命名"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            cancelRenameFolder()
+                          }}
+                        >×</button>
+                      </span>
+                    ) : (
+                      <span className="folder-actions">
+                        <button
+                          type="button"
+                          className="folder-rename"
+                          title="重命名"
+                          aria-label={`重命名 ${label}`}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            startRenameFolder(folder)
+                          }}
+                        ><Icon name="edit" size={13} /></button>
+                        <button
+                          type="button"
+                          className="folder-remove"
+                          title="移除"
+                          aria-label={`移除 ${label}`}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            removeFolder(folder)
+                          }}
+                        >×</button>
+                      </span>
+                    )}
                   </li>
                 )
               })}
@@ -2236,20 +2459,59 @@ export default function App() {
         ) : null}
 
         {folderView ? (
-          <nav className="crumbs" aria-label="目录">
-            {crumbs.map((crumb, index) => (
-              <span key={crumb.rel || 'root'} className="crumb-item">
-                {index > 0 ? <span className="crumb-sep">/</span> : <Icon name="folder" size={14} />}
-                <button
-                  className={`crumb ${index === crumbs.length - 1 ? 'is-current' : ''}`}
-                  onClick={() => setSubDir(crumb.rel)}
-                  disabled={index === crumbs.length - 1}
-                >
-                  {crumb.label}
-                </button>
-              </span>
-            ))}
-          </nav>
+          <div className="folder-bar">
+            <nav className="crumbs" aria-label="目录">
+              {crumbs.map((crumb, index) => (
+                <span key={crumb.rel || 'root'} className="crumb-item">
+                  {index > 0 ? <span className="crumb-sep">/</span> : <Icon name="folder" size={14} />}
+                  <button
+                    className={`crumb ${index === crumbs.length - 1 ? 'is-current' : ''}`}
+                    onClick={() => setSubDir(crumb.rel)}
+                    disabled={index === crumbs.length - 1}
+                  >
+                    {crumb.label}
+                  </button>
+                </span>
+              ))}
+            </nav>
+            <div className="folder-bar-actions">
+              {folderScopeItems.length > 0 ? (
+                folderActiveItems.length > 0 ? (
+                  <button
+                    type="button"
+                    className="folder-bar-status is-running"
+                    onClick={() => setJobsOpen(true)}
+                    title="点击查看转写任务队列"
+                  >
+                    队列中 {folderActiveItems.length} 集
+                  </button>
+                ) : folderPendingItems.length > 0 ? (
+                  <span className="folder-bar-status">未听写 {folderPendingItems.length} / {folderScopeItems.length} 集</span>
+                ) : (
+                  <span className="folder-bar-status">已全部听写（{folderScopeItems.length} 集）</span>
+                )
+              ) : null}
+              <button
+                type="button"
+                className={`btn ${folderPendingItems.length > 0 ? 'primary' : ''} folder-transcribe-btn`}
+                onClick={transcribeFolderAll}
+                disabled={folderBatchBusy || folderScopeItems.length === 0}
+                title={
+                  folderScopeItems.length === 0
+                    ? '这个文件夹里没有音频'
+                    : folderPendingItems.length > 0
+                      ? `批量听写当前文件夹下未转写的 ${folderPendingItems.length} 集（含子文件夹）`
+                      : folderActiveItems.length > 0
+                        ? '查看正在进行的听写任务'
+                        : '所有单集都已有字幕，点击可全部重新听写'
+                }
+              >
+                <Icon name="wave" size={14} />
+                <span>{folderBatchBusy ? '排队中…' : '全部听写'}</span>
+                {folderPendingItems.length > 0 ? <span className="folder-transcribe-badge">{folderPendingItems.length}</span> : null}
+              </button>
+            </div>
+          </div>
         ) : null}
 
         <section className="list-section">
@@ -2519,6 +2781,7 @@ export default function App() {
       {addOpen ? (
         <AddFolderModal
           folders={folders}
+          folderNames={folderNames}
           items={items}
           onClose={() => setAddOpen(false)}
           onSubmit={addFolder}

@@ -46,3 +46,14 @@ export function itemsInDir(items, currentRel) {
   const current = normalizeRel(currentRel)
   return items.filter((item) => normalizeRel(item?.rel) === current)
 }
+
+// 当前目录及其全部子目录下的单集（用于进入文件夹后的「全部听写」）。
+export function itemsUnderDir(items, currentRel) {
+  const current = normalizeRel(currentRel)
+  if (!current) return [...items]
+  const prefix = `${current}/`
+  return items.filter((item) => {
+    const rel = normalizeRel(item?.rel)
+    return rel === current || rel.startsWith(prefix)
+  })
+}

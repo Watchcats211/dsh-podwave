@@ -26,6 +26,7 @@ const isBroadSystemDir = (disp) => ['~/Downloads', '~/Desktop', '~/Documents'].i
 
 export default function AddFolderModal({
   folders = [],
+  folderNames = {},
   items = [],
   onSubmit,
   onPick,
@@ -75,7 +76,7 @@ export default function AddFolderModal({
 
   useEffect(() => {
     loadSuggestions()
-  }, [loadSuggestions, folders.length])
+  }, [loadSuggestions, folders.length, folderNames])
 
   // 打开原生 <dialog closedby="any"> 顶层模态框，并为不支持 closedby 的浏览器补充外部点击轻闭。
   useEffect(() => {
@@ -233,7 +234,7 @@ export default function AddFolderModal({
     : folders.map((f) => ({
         path: f,
         displayPath: f,
-        name: shortPath(f),
+        name: folderNames[f] || shortPath(f),
         count: localCounts.get(f) || 0,
       }))
 

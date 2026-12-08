@@ -26,6 +26,12 @@ test('App.jsx removes legacy TranslateSettingsDialog, guards realtime auto-trans
   assert.match(src, /txLoadedId !== current\.id/, '边播边出字幕必须等待既有字幕加载完成')
   assert.match(src, /setSubDir\(''\)/, '切换侧栏文件夹时应重置 subDir')
   assert.match(src, /liveTapMode\)\s*return\s*undefined/, 'tap 模式下静音看门狗不得误报 BlackHole')
+  assert.match(src, /folderNames/, 'App.jsx 应维护 folderNames 文件夹别名状态')
+  assert.match(src, /sendJSON\(`\$\{API\}\/folders`, 'PATCH'/, 'App.jsx 应通过 PATCH /folders 提交文件夹重命名')
+  assert.match(src, /folder-rename-input/, 'App.jsx 应包含侧边栏内联重命名输入框')
+  assert.match(src, /isComposing/, '文件夹重命名回车应处理输入法组合态')
+  assert.match(src, /全部听写/, '进入文件夹后应渲染「全部听写」操作按钮')
+  assert.match(src, /itemsUnderDir/, '全部听写应覆盖当前文件夹及其子目录下的单集')
 })
 
 test('Player bar toggles transcript panel directly without duplicate floating caption menu', () => {

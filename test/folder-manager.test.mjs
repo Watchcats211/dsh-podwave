@@ -113,6 +113,78 @@ test('host: folders suggestions & preview endpoints detect local directories and
     assert.equal(cleared.files, 0)
     assert.equal(cleared.bytes, 0)
     assert.equal(fs.existsSync(path.join(txDir, 'keep-me.json')), true)
+
+    // 5. 文件夹重命名（只改侧边栏显示别名，不动磁盘目录；空字符串恢复默认；删除文件夹清理别名）
+    const renameRes = await fetch(`${base}/podwave/api/folders`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: '~/Music/Podcasts', name: '  科技与AI播客  ' }),
+    })
+    assert.equal(renameRes.status, 200)
+    const renameBody = await renameRes.json()
+    const realPodcastsDir = renameBody.path
+    assert.equal(renameBody.name, '科技与AI播客')
+    assert.equal(renameBody.folderNames[realPodcastsDir], '科技与AI播客')
+    assert.equal(fs.existsSync(podcastsDir), true, '重命名只改显示名称，不能改动磁盘目录')
+
+    const stateAfterRename = await (await fetch(`${base}/podwave/api/state`)).json()
+    assert.equal(stateAfterRename.folderNames[realPodcastsDir], '科技与AI播客')
+
+    const epAfterRename = await (await fetch(`${base}/podwave/api/episodes`)).json()
+    assert.equal(epAfterRename.folderNames[realPodcastsDir], '科技与AI播客')
+
+    const sugRenamed = await (await fetch(`${base}/podwave/api/folders/suggestions`)).json()
+    const renamedEntry = sugRenamed.folders.find((f) => f.path === realPodcastsDir)
+    assert.equal(renamedEntry?.name, '科技与AI播客')
+    assert.equal(renamedEntry?.customName, '科技与AI播客')
+
+    // 空名称恢复默认
+    const resetRes = await fetch(`${base}/podwave/api/folders`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: realPodcastsDir, name: '   ' }),
+    })
+    assert.equal(resetRes.status, 200)
+    const resetBody = await resetRes.json()
+    assert.equal(resetBody.name, '')
+    assert.equal(resetBody.folderNames[realPodcastsDir], undefined)
+
+    const sugReset = await (await fetch(`${base}/podwave/api/folders/suggestions`)).json()
+    const resetEntry = sugReset.folders.find((f) => f.path === realPodcastsDir)
+    assert.equal(resetEntry?.name, 'Podcasts')
+    assert.equal(resetEntry?.customName, '')
+
+    // 错误参数校验：不存在的目录 404，缺少 name 400
+    const missingFolderRes = await fetch(`${base}/podwave/api/folders`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: '~/NotAddedFolder', name: 'abc' }),
+    })
+    assert.equal(missingFolderRes.status, 404)
+
+    const badNameRes = await fetch(`${base}/podwave/api/folders`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: realPodcastsDir }),
+    })
+    assert.equal(badNameRes.status, 400)
+
+    // 先重命名再删除文件夹，别名映射应随之一并清理
+    await fetch(`${base}/podwave/api/folders`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: realPodcastsDir, name: '待删别名' }),
+    })
+    const delRes = await fetch(`${base}/podwave/api/folders`, {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: realPodcastsDir }),
+    })
+    assert.equal(delRes.status, 200)
+    const delBody = await delRes.json()
+    assert.equal(delBody.folderNames[realPodcastsDir], undefined)
+    const stateAfterDel = await (await fetch(`${base}/podwave/api/state`)).json()
+    assert.equal(stateAfterDel.folderNames[realPodcastsDir], undefined)
   } finally {
     await new Promise((resolve) => server.close(resolve))
     for (const dispose of effects) {

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { childDirs, crumbsFor, itemsInDir, normalizeRel } from '../client/src/lib/tree.js'
+import { childDirs, crumbsFor, itemsInDir, itemsUnderDir, normalizeRel } from '../client/src/lib/tree.js'
 
 // 单集带的是相对根文件夹的 rel 路径，前端靠这几个纯函数把目录树拼出来。
 const items = [
@@ -52,4 +52,20 @@ test('面包屑从根文件夹逐层拆开，第一段 rel 为空', () => {
     { rel: 'sub', label: 'sub' },
     { rel: 'sub/deep', label: 'deep' },
   ])
+})
+
+test('itemsUnderDir 包含当前目录与所有子目录的单集，且不做前缀误伤', () => {
+  const withPrefix = [...items, { id: 'f', rel: 'sub2' }]
+  assert.deepEqual(
+    itemsUnderDir(withPrefix, '').map((item) => item.id),
+    ['a', 'b', 'c', 'd', 'e', 'f'],
+  )
+  assert.deepEqual(
+    itemsUnderDir(withPrefix, 'sub').map((item) => item.id),
+    ['b', 'c'],
+  )
+  assert.deepEqual(
+    itemsUnderDir(withPrefix, 'sub/deep').map((item) => item.id),
+    ['c'],
+  )
 })

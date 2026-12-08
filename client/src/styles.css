@@ -348,6 +348,11 @@ textarea:focus-visible,
   color: var(--text);
 }
 
+.folder-list li.is-editing {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
 .slot-dot {
   width: 7px;
   height: 7px;
@@ -380,7 +385,18 @@ textarea:focus-visible,
   font-variant-numeric: tabular-nums;
 }
 
+.folder-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.folder-rename,
 .folder-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 0;
   background: transparent;
   color: var(--dim);
@@ -392,9 +408,28 @@ textarea:focus-visible,
   transition: opacity 0.12s, color 0.12s, background 0.12s;
 }
 
+.folder-list li:hover .folder-rename,
+.folder-list li:focus-within .folder-rename,
+.folder-list li.is-editing .folder-rename,
 .folder-list li:hover .folder-remove,
-.folder-list li:focus-within .folder-remove { opacity: 1; }
+.folder-list li:focus-within .folder-remove,
+.folder-list li.is-editing .folder-remove { opacity: 1; }
+.folder-rename:hover { color: var(--text); background: var(--surface-2); }
 .folder-remove:hover { color: var(--danger); background: var(--danger-soft); }
+
+.folder-rename-input {
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  outline: 0;
+}
 
 /* 侧栏底部：浅色 / 深色 / 系统 三态拨片 */
 
@@ -696,6 +731,78 @@ textarea:focus-visible,
 .continue-text .mini-track { margin-top: 4px; }
 
 /* 目录面包屑与子文件夹行 */
+
+.folder-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.folder-bar .crumbs {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  margin-bottom: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+
+.folder-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.folder-bar-status {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.folder-bar-status.is-running {
+  border: 0;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--teal-soft);
+  color: var(--teal);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.folder-bar-status.is-running:hover {
+  filter: brightness(1.08);
+}
+
+.folder-transcribe-btn {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12.5px;
+}
+
+.folder-transcribe-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-ink) 16%, transparent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
 
 .crumbs {
   display: flex;
