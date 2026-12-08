@@ -39,6 +39,13 @@ test('App.jsx removes legacy TranslateSettingsDialog, guards realtime auto-trans
   assert.match(src, /application\/x-podwave-folder/, '内部文件夹拖拽应使用专用 MIME，不触发外部文件导入')
   assert.match(src, /computeFolderMove/, 'App.jsx 应使用 computeFolderMove 计算拖拽目标')
   assert.match(src, /TAG_COLORS/, 'App.jsx 应提供多色标签调色板')
+  assert.match(src, /全部听写加翻译/, '文件夹栏应提供「全部听写加翻译」按钮')
+  assert.match(src, /transcribeAndTranslateFolderAll/, 'App.jsx 应实现 transcribeAndTranslateFolderAll')
+  assert.match(src, /folderTranslatePendingItems/, 'App.jsx 应统计待听写/补翻单集')
+  assert.match(src, /EPISODE_GROUP_MODES/, 'App.jsx 应接入全部单集排布模式')
+  assert.match(src, /groupEpisodes/, 'App.jsx 应按类型分组排布全部单集')
+  assert.match(src, /tagFilter/, 'App.jsx 应提供按标签筛选全部单集')
+  assert.match(src, /有译文/, '筛选栏应提供「有译文」快捷筛选')
 })
 
 test('Player bar toggles transcript panel directly without duplicate floating caption menu', () => {

@@ -83,3 +83,108 @@ export function computeFolderMove(
   const changed = orderChanged || nextTagId !== prevTagId
   return { folders: nextFolders, folderTagMap: nextTagMap, tagId: nextTagId, changed }
 }
+
+export const EPISODE_GROUP_MODES = [
+  { id: 'none', label: '平铺列表' },
+  { id: 'tag', label: '按标签排布' },
+  { id: 'folder', label: '按文件夹排布' },
+  { id: 'transcript', label: '按听写状态排布' },
+]
+
+/**
+ * 按侧边栏标签筛选单集：'' = 全部类型；'__ungrouped__' = 未分类；其余按文件夹归属标签过滤。
+ */
+export function filterEpisodesByTag(items = [], tagFilter = '', folderTags = [], folderTagMap = {}) {
+  if (!tagFilter) return items
+  const validTagIds = new Set(folderTags.map((tag) => tag.id))
+  if (tagFilter === '__ungrouped__') {
+    return items.filter((item) => !item?.root || !validTagIds.has(folderTagMap?.[item.root]))
+  }
+  if (!validTagIds.has(tagFilter)) return []
+  return items.filter((item) => item?.root && folderTagMap?.[item.root] === tagFilter)
+}
+
+/**
+ * 按类型对「全部单集」分组排布：支持平铺 / 按标签 / 按文件夹 / 按听写状态，跳过空分组。
+ */
+export function groupEpisodes(
+  items = [],
+  { groupBy = 'none', folders = [], folderTags = [], folderTagMap = {}, folderNames = {}, fallbackFolderLabel = (f) => f } = {},
+) {
+  if (groupBy === 'none' || !items.length) {
+    return [{ key: 'all', label: '', color: '', kind: 'none', items }]
+  }
+
+  if (groupBy === 'tag') {
+    const validTagIds = new Set(folderTags.map((tag) => tag.id))
+    const buckets = new Map(folderTags.map((tag) => [tag.id, []]))
+    const ungrouped = []
+    for (const item of items) {
+      const tagId = item?.root ? folderTagMap?.[item.root] : ''
+      if (tagId && validTagIds.has(tagId)) buckets.get(tagId).push(item)
+      else ungrouped.push(item)
+    }
+    const groups = []
+    for (const tag of folderTags) {
+      const list = buckets.get(tag.id) || []
+      if (list.length) groups.push({ key: `tag:${tag.id}`, label: tag.name, color: tag.color, kind: 'tag', items: list })
+    }
+    if (ungrouped.length) {
+      groups.push({ key: 'tag:__ungrouped__', label: '未分类', color: '', kind: 'tag', items: ungrouped })
+    }
+    return groups
+  }
+
+  if (groupBy === 'folder') {
+    const buckets = new Map()
+    for (const item of items) {
+      const key = item?.root || '__other__'
+      const list = buckets.get(key) || []
+      list.push(item)
+      buckets.set(key, list)
+    }
+    const groups = []
+    const seen = new Set()
+    for (const folder of folders) {
+      const list = buckets.get(folder)
+      if (!list?.length) continue
+      seen.add(folder)
+      groups.push({
+        key: `folder:${folder}`,
+        label: folderNames?.[folder] || fallbackFolderLabel(folder),
+        color: '',
+        kind: 'folder',
+        items: list,
+      })
+    }
+    for (const [key, list] of buckets.entries()) {
+      if (seen.has(key) || !list.length) continue
+      groups.push({
+        key: `folder:${key}`,
+        label: key === '__other__' ? '其他来源' : (folderNames?.[key] || fallbackFolderLabel(key)),
+        color: '',
+        kind: 'folder',
+        items: list,
+      })
+    }
+    return groups
+  }
+
+  if (groupBy === 'transcript') {
+    const bilingual = []
+    const transcribed = []
+    const pending = []
+    for (const item of items) {
+      if (item?.hasTranscript && !item?.partialTranscript && item?.hasTranslation) bilingual.push(item)
+      else if (item?.hasTranscript && !item?.partialTranscript) transcribed.push(item)
+      else pending.push(item)
+    }
+    const groups = []
+    if (bilingual.length) groups.push({ key: 'tx:bilingual', label: '双语字幕', color: 'teal', kind: 'transcript', items: bilingual })
+    if (transcribed.length) groups.push({ key: 'tx:transcribed', label: '仅有字幕', color: 'emerald', kind: 'transcript', items: transcribed })
+    if (pending.length) groups.push({ key: 'tx:pending', label: '未听写', color: 'slate', kind: 'transcript', items: pending })
+    return groups
+  }
+
+  return [{ key: 'all', label: '', color: '', kind: 'none', items }]
+}

@@ -13,7 +13,14 @@ process.env.PODWAVE_HOME = home
 process.env.PODWAVE_DATA_DIR = path.join(home, '.podwave')
 process.env.PODWAVE_MODELS_NO_PROJECT = '1'
 
-const { TAG_COLORS, computeFolderMove, groupFoldersByTag } = await import('../client/src/lib/folderLayout.js')
+const {
+  TAG_COLORS,
+  EPISODE_GROUP_MODES,
+  computeFolderMove,
+  filterEpisodesByTag,
+  groupEpisodes,
+  groupFoldersByTag,
+} = await import('../client/src/lib/folderLayout.js')
 const stateMod = await import('../src/state.js')
 const hostMod = await import('../src/host.js')
 
@@ -245,4 +252,55 @@ test('folder tags CRUD, folder drag order persistence, and state.json reload', a
       }
     }
   }
+})
+
+test('filterEpisodesByTag and groupEpisodes support tag filtering and type-based arrangement', () => {
+  const tags = [
+    { id: 't1', name: '英语', color: 'coral' },
+    { id: 't2', name: '科技', color: 'blue' },
+  ]
+  const folders = ['/f1', '/f2', '/f3']
+  const folderNames = { '/f1': 'BBC 精听' }
+  const folderTagMap = { '/f1': 't1', '/f2': 't2', '/f-orphan': 'deleted' }
+  const episodes = [
+    { id: 'e1', root: '/f1', hasTranscript: true, hasTranslation: true },
+    { id: 'e2', root: '/f2', hasTranscript: true, hasTranslation: false },
+    { id: 'e3', root: '/f3', hasTranscript: false, hasTranslation: false },
+    { id: 'e4', root: null, hasTranscript: true, partialTranscript: true, hasTranslation: false },
+  ]
+
+  assert.equal(EPISODE_GROUP_MODES.length, 4)
+  assert.deepEqual(filterEpisodesByTag(episodes, '', tags, folderTagMap).map((e) => e.id), ['e1', 'e2', 'e3', 'e4'])
+  assert.deepEqual(filterEpisodesByTag(episodes, 't1', tags, folderTagMap).map((e) => e.id), ['e1'])
+  assert.deepEqual(filterEpisodesByTag(episodes, '__ungrouped__', tags, folderTagMap).map((e) => e.id), ['e3', 'e4'])
+  assert.deepEqual(filterEpisodesByTag(episodes, 'deleted', tags, folderTagMap).map((e) => e.id), [])
+
+  const byTag = groupEpisodes(episodes, { groupBy: 'tag', folders, folderTags: tags, folderTagMap, folderNames })
+  assert.deepEqual(byTag.map((g) => [g.label, g.color, g.items.map((i) => i.id)]), [
+    ['英语', 'coral', ['e1']],
+    ['科技', 'blue', ['e2']],
+    ['未分类', '', ['e3', 'e4']],
+  ])
+
+  const byFolder = groupEpisodes(episodes, {
+    groupBy: 'folder',
+    folders,
+    folderTags: tags,
+    folderTagMap,
+    folderNames,
+    fallbackFolderLabel: (f) => f.slice(1),
+  })
+  assert.deepEqual(byFolder.map((g) => [g.label, g.items.map((i) => i.id)]), [
+    ['BBC 精听', ['e1']],
+    ['f2', ['e2']],
+    ['f3', ['e3']],
+    ['其他来源', ['e4']],
+  ])
+
+  const byTx = groupEpisodes(episodes, { groupBy: 'transcript' })
+  assert.deepEqual(byTx.map((g) => [g.label, g.items.map((i) => i.id)]), [
+    ['双语字幕', ['e1']],
+    ['仅有字幕', ['e2']],
+    ['未听写', ['e3', 'e4']],
+  ])
 })

@@ -13,7 +13,7 @@ export function jobLabel(job) {
   if (job.status === 'queued') return '排队中'
   const stage =
     job.stage === 'translating'
-      ? '自动翻译中'
+      ? '翻译中'
       : job.stage === 'diarizing'
         ? '识别说话人'
         : job.stage === 'merging'

@@ -1304,6 +1304,8 @@ async function route(ctx, req, res) {
     const force = Boolean(body?.force)
     const resume = Boolean(body?.resume)
     const realtime = Boolean(body?.realtime)
+    const translate = typeof body?.translate === 'boolean' ? body.translate : undefined
+    const translateTarget = body?.target === 'en' ? 'en' : body?.target === 'zh' ? 'zh' : ''
     let episode = getEpisode(transcribeId)
     if (!episode && isXyzId(transcribeId)) {
       const current = await getTranscriptionState(transcribeId)
@@ -1318,7 +1320,7 @@ async function route(ctx, req, res) {
       return json(res, 200, { status: 'queued', stage: 'downloading', progress: 0 })
     }
     if (!episode) return json(res, 404, { error: '单集不存在' })
-    const result = await startTranscription(episode, { force, resume, realtime })
+    const result = await startTranscription(episode, { force, resume, realtime, translate, translateTarget })
     return json(res, 200, result)
   }
 
@@ -1350,9 +1352,11 @@ async function route(ctx, req, res) {
     const body = await readJson(req)
     const ids = Array.isArray(body?.ids) ? body.ids.map((id) => String(id)) : []
     const force = Boolean(body?.force)
+    const translate = typeof body?.translate === 'boolean' ? body.translate : undefined
+    const target = body?.target === 'en' ? 'en' : body?.target === 'zh' ? 'zh' : ''
     const episodes = ids.map((id) => getEpisode(id)).filter(Boolean)
     if (!episodes.length) return json(res, 400, { error: '没有可转写的单集' })
-    const result = await enqueueBatch(episodes, { force })
+    const result = await enqueueBatch(episodes, { force, translate, target })
     return json(res, 200, result)
   }
 

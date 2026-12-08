@@ -154,8 +154,15 @@ export default function Icon({ name, size = 18 }) {
     case 'tag':
       return (
         <svg {...common}>
-          <path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
+          <path d="M20.59 13.41 13.42 20.58a2.12 2.12 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
           <circle cx="7.5" cy="7.5" r="1.2" fill="currentColor" stroke="none" />
+        </svg>
+      )
+    case 'translate':
+      return (
+        <svg {...common}>
+          <path d="M5 8h10M10 5v3M7 8c0 4 2.5 7 6 8.5M12.5 8c-.8 3-3 5.8-6.5 7.5" />
+          <path d="M14 19l3.2-8 3.2 8M15.1 16.5h4.2" />
         </svg>
       )
     default:

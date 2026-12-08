@@ -13,7 +13,7 @@ import LiveHistoryPanel from './components/LiveHistoryPanel.jsx'
 import { useThemeControl } from './lib/theme.js'
 import { fmtTime, fmtDuration, fmtDate, initialOf, shortPath } from './lib/format.js'
 import { childDirs as buildChildDirs, crumbsFor, itemsUnderDir } from './lib/tree.js'
-import { TAG_COLORS, computeFolderMove, groupFoldersByTag } from './lib/folderLayout.js'
+import { TAG_COLORS, EPISODE_GROUP_MODES, computeFolderMove, filterEpisodesByTag, groupEpisodes, groupFoldersByTag } from './lib/folderLayout.js'
 import { jobLabel } from './lib/jobLabel.js'
 import { stripHtml } from './lib/speaker.js'
 
@@ -170,6 +170,16 @@ export default function App() {
   // folderView 是「添加进来的根文件夹」，subDir 是点进去的子目录（绝对路径）。
   const [subDir, setSubDir] = useState('')
   const [filter, setFilter] = useState('all')
+  const [tagFilter, setTagFilter] = useState('')
+  const [groupBy, setGroupBy] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem('podwave:groupBy')
+      return EPISODE_GROUP_MODES.some((mode) => mode.id === saved) ? saved : 'none'
+    } catch {
+      return 'none'
+    }
+  })
+  const [collapsedEpGroups, setCollapsedEpGroups] = useState({})
 
   const [detailId, setDetailId] = useState(null)
   const [current, setCurrent] = useState(null)
@@ -1155,8 +1165,13 @@ export default function App() {
         const res = await sendJSON(`${API}/episodes/${job.episodeId}/transcribe/cancel`, 'POST', {})
         if (res?.status === 'none') flash('这个任务已经不在队列里了')
         else flash(res?.status === 'cancelling' ? '正在取消转写…' : '已取消转写')
-      } else if (action === 'retry') await sendJSON(`${API}/episodes/${job.episodeId}/transcribe`, 'POST', { resume: true })
-      else if (action === 'clear') await sendJSON(`${API}/jobs`, 'DELETE', { key: job.key })
+      } else if (action === 'retry') {
+        await sendJSON(`${API}/episodes/${job.episodeId}/transcribe`, 'POST', {
+          resume: true,
+          ...(typeof job.translate === 'boolean' ? { translate: job.translate } : {}),
+          ...(job.translateTarget ? { target: job.translateTarget } : {}),
+        })
+      } else if (action === 'clear') await sendJSON(`${API}/jobs`, 'DELETE', { key: job.key })
     } catch (err) {
       flash(`操作失败：${err.message}`)
     }
@@ -1164,11 +1179,17 @@ export default function App() {
     setJobs(data.items || [])
   }, [flash])
 
-  const submitBatch = useCallback(async (ids, { force = false, openJobs = false } = {}) => {
+  const submitBatch = useCallback(async (ids, { force = false, translate, target = '', openJobs = false } = {}) => {
     const unique = [...new Set(ids)]
     if (!unique.length) return null
     try {
-      const res = await sendJSON(`${API}/transcribe/batch`, 'POST', force ? { ids: unique, force: true } : { ids: unique })
+      const payload = {
+        ids: unique,
+        ...(force ? { force: true } : {}),
+        ...(typeof translate === 'boolean' ? { translate } : {}),
+        ...(target ? { target } : {}),
+      }
+      const res = await sendJSON(`${API}/transcribe/batch`, 'POST', payload)
       await refreshJobs().catch(() => {})
       if (res.queued > 0 && openJobs) setJobsOpen(true)
       if (res.queued === 0 && res.errors?.length) {
@@ -1373,9 +1394,19 @@ export default function App() {
     [dirItems, folderView, currentRel],
   )
 
+  const changeGroupBy = useCallback((next) => {
+    setGroupBy(next)
+    setCollapsedEpGroups({})
+    try {
+      window.localStorage.setItem('podwave:groupBy', next)
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
   const visible = useMemo(() => {
     const text = query.trim().toLowerCase()
-    return ordered.filter((item) => {
+    const base = ordered.filter((item) => {
       // 选中某个文件夹时只看这个文件夹里的内容（小宇宙等远端条目不归任何本地文件夹）。
       if (folderView && item.root !== folderView) return false
       if (folderView) {
@@ -1391,10 +1422,22 @@ export default function App() {
       if (view === 'finished') return ratio >= 0.97
       if (filter === 'unheard') return pos <= 5
       if (filter === 'transcribed') return Boolean(item.hasTranscript)
+      if (filter === 'translated') return Boolean(item.hasTranslation)
       if (filter === 'favorites') return Boolean(item.favorite)
       return true
     })
-  }, [ordered, query, view, filter, progress, folderView, currentRel])
+    if (!folderView && tagFilter) {
+      return filterEpisodesByTag(base, tagFilter, folderTags, folderTagMap)
+    }
+    return base
+  }, [ordered, query, view, filter, progress, folderView, currentRel, tagFilter, folderTags, folderTagMap])
+
+  const episodeGroups = useMemo(
+    () => (!folderView && groupBy !== 'none'
+      ? groupEpisodes(visible, { groupBy, folders, folderTags, folderTagMap, folderNames, fallbackFolderLabel: shortPath })
+      : []),
+    [folderView, groupBy, visible, folders, folderTags, folderTagMap, folderNames],
+  )
 
   const unTranscribed = useMemo(() => visible.filter((item) => !item.hasTranscript || item.partialTranscript), [visible])
 
@@ -1448,6 +1491,16 @@ export default function App() {
   const folderPendingItems = useMemo(
     () => folderScopeItems.filter((item) => (!item.hasTranscript || item.partialTranscript) && !activeTranscribeIds.has(item.id)),
     [folderScopeItems, activeTranscribeIds],
+  )
+  const folderTranslateTarget = trTarget === 'en' ? 'en' : (trConfig?.target === 'en' ? 'en' : 'zh')
+  const folderTranslateLabel = folderTranslateTarget === 'en' ? '英文' : '中文'
+  const folderTranslatePendingItems = useMemo(
+    () => folderScopeItems.filter((item) => {
+      if (activeTranscribeIds.has(item.id)) return false
+      if (!item.hasTranscript || item.partialTranscript) return true
+      return !(item.translations || []).includes(folderTranslateTarget)
+    }),
+    [folderScopeItems, activeTranscribeIds, folderTranslateTarget],
   )
   const detailItem = detailId ? (items.find((item) => item.id === detailId) || (current?.id === detailId ? current : null)) : null
   const subline = loading
@@ -1999,11 +2052,12 @@ export default function App() {
       setFolderTagMap(res.folderTagMap || {})
       if (colorPickerTagId === tag.id) setColorPickerTagId('')
       if (editingTagId === tag.id) cancelRenameTag()
+      if (tagFilter === tag.id) setTagFilter('')
       flash(`已删除标签「${tag.name}」`)
     } catch (err) {
       setError(err.message)
     }
-  }, [colorPickerTagId, editingTagId, cancelRenameTag, flash])
+  }, [colorPickerTagId, editingTagId, tagFilter, cancelRenameTag, flash])
 
   const setDropTarget = useCallback((next) => {
     setDropIndicator((prev) => {
@@ -2130,6 +2184,7 @@ export default function App() {
           setDetailId(null)
           setView('all')
           setFilter('all')
+          setTagFilter('')
           setQuery('')
           setSubDir('')
           setFolderView((prev) => (prev === folder ? '' : folder))
@@ -2141,6 +2196,7 @@ export default function App() {
           setDetailId(null)
           setView('all')
           setFilter('all')
+          setTagFilter('')
           setQuery('')
           setSubDir('')
           setFolderView((prev) => (prev === folder ? '' : folder))
@@ -2251,7 +2307,7 @@ export default function App() {
       if (!ok) return
       setFolderBatchBusy(true)
       try {
-        await submitBatch(folderPendingItems.map((item) => item.id), { openJobs: true })
+        await submitBatch(folderPendingItems.map((item) => item.id), { translate: false, openJobs: true })
       } finally {
         setFolderBatchBusy(false)
       }
@@ -2274,11 +2330,98 @@ export default function App() {
     if (!ok) return
     setFolderBatchBusy(true)
     try {
-      await submitBatch(folderScopeItems.map((item) => item.id), { force: true, openJobs: true })
+      await submitBatch(folderScopeItems.map((item) => item.id), { force: true, translate: false, openJobs: true })
     } finally {
       setFolderBatchBusy(false)
     }
   }, [folderView, folderBatchBusy, folderScopeItems, folderPendingItems, folderActiveItems, viewTitle, txSettings, submitBatch, flash])
+
+  const transcribeAndTranslateFolderAll = useCallback(async () => {
+    if (!folderView || folderBatchBusy) return
+    if (!folderScopeItems.length) {
+      flash('这个文件夹里还没有可听写的音频')
+      return
+    }
+    const asrCloud = (txSettings?.provider || 'api') === 'api'
+    const trLocal = (trConfig?.provider || 'dsh') === 'local'
+    const costTip = asrCloud
+      ? '走云端语音识别 + 翻译，会消耗识别与模型调用额度。'
+      : (trLocal ? '走本地模型转写与翻译，不花钱但会占用 CPU/GPU。' : '走本地模型转写 + 云端模型翻译。')
+
+    if (folderTranslatePendingItems.length > 0) {
+      const needTranscribeCount = folderTranslatePendingItems.filter((item) => !item.hasTranscript || item.partialTranscript).length
+      const needTranslateOnlyCount = folderTranslatePendingItems.length - needTranscribeCount
+      const skippedCount = folderScopeItems.length - folderTranslatePendingItems.length
+      const lines = [`将「${viewTitle}」下待处理的 ${folderTranslatePendingItems.length} 集加入队列（目标语言：${folderTranslateLabel}）？`]
+      if (needTranscribeCount > 0 && needTranslateOnlyCount > 0) {
+        lines.push(`其中 ${needTranscribeCount} 集先听写再翻译，${needTranslateOnlyCount} 集已有字幕将直接补翻。`)
+      } else if (needTranscribeCount > 0) {
+        lines.push(`共 ${needTranscribeCount} 集将依次完成听写并自动翻译成${folderTranslateLabel}。`)
+      } else {
+        lines.push(`这 ${needTranslateOnlyCount} 集已有字幕，将只补翻成${folderTranslateLabel}，不重复听写。`)
+      }
+      if (skippedCount > 0) lines.push(`已有字幕和译文或已在队列中的 ${skippedCount} 集会自动跳过。`)
+      lines.push('', costTip)
+      const ok = await askConfirm({
+        title: '全部听写加翻译',
+        message: lines.join('\n'),
+        confirmLabel: `开始听写+翻译（${folderTranslatePendingItems.length} 集）`,
+      })
+      if (!ok) return
+      setFolderBatchBusy(true)
+      try {
+        await submitBatch(folderTranslatePendingItems.map((item) => item.id), {
+          translate: true,
+          target: folderTranslateTarget,
+          openJobs: true,
+        })
+      } finally {
+        setFolderBatchBusy(false)
+      }
+      return
+    }
+
+    if (folderActiveItems.length > 0) {
+      setJobsOpen(true)
+      flash(`这个文件夹有 ${folderActiveItems.length} 集正在处理队列中`)
+      return
+    }
+
+    const ok = await askConfirm({
+      title: '全部重新听写加翻译',
+      message: [
+        `「${viewTitle}」下的 ${folderScopeItems.length} 集都已经有字幕和${folderTranslateLabel}译文了。要全部覆盖重新听写并重翻吗？`,
+        '',
+        costTip,
+      ].join('\n'),
+      confirmLabel: `全部重听+重翻（${folderScopeItems.length} 集）`,
+    })
+    if (!ok) return
+    setFolderBatchBusy(true)
+    try {
+      await submitBatch(folderScopeItems.map((item) => item.id), {
+        force: true,
+        translate: true,
+        target: folderTranslateTarget,
+        openJobs: true,
+      })
+    } finally {
+      setFolderBatchBusy(false)
+    }
+  }, [
+    folderView,
+    folderBatchBusy,
+    folderScopeItems,
+    folderTranslatePendingItems,
+    folderActiveItems,
+    folderTranslateTarget,
+    folderTranslateLabel,
+    viewTitle,
+    txSettings,
+    trConfig,
+    submitBatch,
+    flash,
+  ])
 
   useEffect(() => {
     const onKey = (event) => {
@@ -2332,7 +2475,7 @@ export default function App() {
         <div className="brand">
           <span className="brand-mark"><Icon name="wave" size={16} /></span>
           <span className="brand-name">Podwave</span>
-          <span className="brand-version">0.15</span>
+          <span className="brand-version">0.16</span>
           <button className="icon-btn brand-collapse" title="收起侧边栏" onClick={toggleNav}>
             <Icon name="chevron-left" size={16} />
           </button>
@@ -2904,17 +3047,68 @@ export default function App() {
           <LiveHistoryPanel items={liveHistory} onRefresh={loadLiveHistory} onFlash={flash} />
         ) : (
           <>
-        <div className="filter-chips">
-          {[
-            ['all', '全部'],
-            ['unheard', '未听'],
-            ['transcribed', '有字幕'],
-            ['favorites', '收藏'],
-          ].map(([key, label]) => (
-            <button key={key} className={`chip ${filter === key ? 'is-on' : ''}`} onClick={() => setFilter(key)}>
-              {label}
-            </button>
-          ))}
+        <div className="filter-bar">
+          <div className="filter-chips">
+            {[
+              ['all', '全部'],
+              ['unheard', '未听'],
+              ['transcribed', '有字幕'],
+              ['translated', '有译文'],
+              ['favorites', '收藏'],
+            ].map(([key, label]) => (
+              <button key={key} className={`chip ${filter === key ? 'is-on' : ''}`} onClick={() => setFilter(key)}>
+                {label}
+              </button>
+            ))}
+            {!folderView && folderTags.length > 0 ? (
+              <>
+                <span className="chip-sep" aria-hidden="true" />
+                <button
+                  type="button"
+                  className={`chip ${!tagFilter ? 'is-on' : ''}`}
+                  onClick={() => setTagFilter('')}
+                >
+                  全部类型
+                </button>
+                {folderTags.map((tag) => (
+                  <button
+                    key={tag.id}
+                    type="button"
+                    data-tag-color={tag.color}
+                    className={`chip ${tagFilter === tag.id ? 'is-on' : ''}`}
+                    onClick={() => setTagFilter((prev) => (prev === tag.id ? '' : tag.id))}
+                  >
+                    <span className="chip-dot" aria-hidden="true" />
+                    <span>{tag.name}</span>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={`chip ${tagFilter === '__ungrouped__' ? 'is-on' : ''}`}
+                  onClick={() => setTagFilter((prev) => (prev === '__ungrouped__' ? '' : '__ungrouped__'))}
+                >
+                  未分类
+                </button>
+              </>
+            ) : null}
+          </div>
+          {!folderView ? (
+            <div className="filter-arrange">
+              <label className="group-select-wrap">
+                <span>排布</span>
+                <select
+                  className="group-select"
+                  value={groupBy}
+                  onChange={(event) => changeGroupBy(event.target.value)}
+                  aria-label="单集排布方式"
+                >
+                  {EPISODE_GROUP_MODES.map((mode) => (
+                    <option key={mode.id} value={mode.id}>{mode.label}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          ) : null}
         </div>
         {view === 'all' && !query && continueList.length > 0 ? (
           <section className="continue">
@@ -3005,6 +3199,27 @@ export default function App() {
                 <span>{folderBatchBusy ? '排队中…' : '全部听写'}</span>
                 {folderPendingItems.length > 0 ? <span className="folder-transcribe-badge">{folderPendingItems.length}</span> : null}
               </button>
+              <button
+                type="button"
+                className={`btn ${folderTranslatePendingItems.length > 0 ? 'is-translate' : ''} folder-transcribe-btn`}
+                onClick={transcribeAndTranslateFolderAll}
+                disabled={folderBatchBusy || folderScopeItems.length === 0}
+                title={
+                  folderScopeItems.length === 0
+                    ? '这个文件夹里没有音频'
+                    : folderTranslatePendingItems.length > 0
+                      ? `一键完成当前文件夹（含子文件夹）的听写与${folderTranslateLabel}翻译，待处理 ${folderTranslatePendingItems.length} 集`
+                      : folderActiveItems.length > 0
+                        ? '查看正在进行的听写与翻译任务'
+                        : `所有单集都已有字幕和${folderTranslateLabel}译文，点击可全部重新听写加翻译`
+                }
+              >
+                <Icon name="translate" size={14} />
+                <span>{folderBatchBusy ? '排队中…' : '全部听写加翻译'}</span>
+                {folderTranslatePendingItems.length > 0 ? (
+                  <span className="folder-transcribe-badge">{folderTranslatePendingItems.length}</span>
+                ) : null}
+              </button>
             </div>
           </div>
         ) : null}
@@ -3052,6 +3267,42 @@ export default function App() {
               </p>
               {items.length === 0 ? <button className="btn primary" onClick={() => setAddOpen(true)}>添加文件夹</button> : null}
               {items.length > 0 && folderView ? <button className="btn" onClick={() => setFolderView('')}>清除文件夹筛选</button> : null}
+            </div>
+          ) : !folderView && groupBy !== 'none' && episodeGroups.length > 0 ? (
+            <div className="episode-groups">
+              {episodeGroups.map((group) => {
+                const isCollapsed = Boolean(collapsedEpGroups[group.key])
+                return (
+                  <div key={group.key} className={`episode-group ${isCollapsed ? 'is-collapsed' : ''}`}>
+                    <button
+                      type="button"
+                      className="episode-group-head"
+                      data-tag-color={group.color || undefined}
+                      onClick={() => setCollapsedEpGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))}
+                    >
+                      <span className="episode-group-chevron" aria-hidden="true">
+                        <Icon name="chevron-right" size={13} />
+                      </span>
+                      {group.color ? <span className="episode-group-dot" aria-hidden="true" /> : null}
+                      <span className="episode-group-title">{group.label}</span>
+                      <span className="episode-group-count">{group.items.length} 集</span>
+                    </button>
+                    {!isCollapsed ? (
+                      <EpisodeList
+                        visible={group.items}
+                        progress={progress}
+                        currentId={current?.id}
+                        playing={playing}
+                        batchMode={batchMode}
+                        selected={selected}
+                        onOpenEpisode={openEpisode}
+                        onToggleSelected={toggleSelected}
+                        onToggleFavorite={toggleFavorite}
+                      />
+                    ) : null}
+                  </div>
+                )
+              })}
             </div>
           ) : (
             <EpisodeList

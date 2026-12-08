@@ -58,8 +58,12 @@ const hostMod = await import('../src/host.js')
 
 const { enqueueBatch, readTranscript, saveTranscript, stopAll } = transcribe
 
-function writeWavFile(filePath, seconds = 2) {
-  const samples = new Float32Array(Math.round(16000 * seconds)).fill(0.1)
+function writeWavFile(filePath, seconds = 2, seed = 1) {
+  const len = Math.round(16000 * seconds)
+  const samples = new Float32Array(len)
+  for (let i = 0; i < len; i += 1) {
+    samples[i] = Math.sin((i + seed * 97) * 0.015 * seed) * 0.25
+  }
   const wav = Buffer.from(encodeWav(samples, 16000))
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   fs.writeFileSync(filePath, wav)
@@ -141,9 +145,9 @@ test('POST /podwave/api/transcribe/batch queues untranscribed + partial episodes
     hostMod.default.apply(ctx)
 
     const folder = path.join(home, 'BatchPodcasts')
-    writeWavFile(path.join(folder, 'ep-done.wav'), 2)
-    writeWavFile(path.join(folder, 'sub', 'ep-partial.wav'), 2)
-    writeWavFile(path.join(folder, 'sub', 'ep-fresh.wav'), 2)
+    writeWavFile(path.join(folder, 'ep-done.wav'), 2, 1)
+    writeWavFile(path.join(folder, 'sub', 'ep-partial.wav'), 2, 2)
+    writeWavFile(path.join(folder, 'sub', 'ep-fresh.wav'), 2, 3)
 
     const addRes = await fetch(`${base}/podwave/api/folders`, {
       method: 'POST',
@@ -248,6 +252,197 @@ test('POST /podwave/api/transcribe/batch queues untranscribed + partial episodes
     }
   } finally {
     stopAll()
+    hostServer.closeAllConnections?.()
+    asrServer.closeAllConnections?.()
+    await new Promise((resolve) => hostServer.close(resolve))
+    await new Promise((resolve) => asrServer.close(resolve))
+    hostMod.closeWatchers?.()
+    for (const dispose of effects) {
+      try {
+        dispose()
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+})
+
+test('POST /podwave/api/transcribe/batch supports translate=false, translate=true (transcribe+translate & translate-only), and fail-fast', async () => {
+  let asrCalls = 0
+  let llmCalls = 0
+  const asrServer = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      asrCalls += 1
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ text: 'Hello from English podcast.' }))
+    })
+  })
+  await new Promise((resolve) => asrServer.listen(0, '127.0.0.1', resolve))
+  const asrBase = `http://127.0.0.1:${asrServer.address().port}`
+
+  const effects = []
+  let handler = null
+  const ctx = {
+    get: (name) => {
+      if (name === 'connection') return { requestRejection: () => null }
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) }
+      if (name === 'llm') {
+        return {
+          prepareCall: async () => ({
+            config: {},
+            stream: async function* ({ messages }) {
+              llmCalls += 1
+              const prompt = messages[0]?.content?.[0]?.text || ''
+              const lines = prompt.split('\n').filter((line) => /^\d+\.\s/.test(line))
+              const out = lines.map((_, idx) => `${idx + 1}. 中文译文${idx + 1}`).join('\n')
+              yield { type: 'text-delta', text: out }
+              yield { type: 'finish', reason: { kind: 'stop' } }
+            },
+          }),
+        }
+      }
+      return undefined
+    },
+    effect: (fn) => {
+      const dispose = fn()
+      if (typeof dispose === 'function') effects.push(dispose)
+      return dispose
+    },
+    webServer: {
+      register: (config) => {
+        handler = config.handler
+        return () => {}
+      },
+    },
+  }
+  const hostServer = http.createServer((req, res) => handler(req, res))
+  await new Promise((resolve) => hostServer.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${hostServer.address().port}`
+
+  try {
+    updateSection('api', { base: asrBase, key: 'test-asr-key' })
+    updateSection('transcribe', { provider: 'api', asrChannel: 'custom-api', diarize: false })
+    updateSection('translate', { provider: 'dsh', dshRoute: '', target: 'zh', autoAfterTranscribe: true })
+
+    hostMod.default.apply(ctx)
+
+    const folder = path.join(home, 'BatchTranslatePodcasts')
+    writeWavFile(path.join(folder, 'ep-only-tx.wav'), 2, 4)
+    writeWavFile(path.join(folder, 'ep-both.wav'), 2, 5)
+    writeWavFile(path.join(folder, 'ep-tr-only.wav'), 2, 6)
+    writeWavFile(path.join(folder, 'ep-already-bi.wav'), 2, 7)
+
+    await fetch(`${base}/podwave/api/folders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: folder }),
+    })
+    await fetch(`${base}/podwave/api/scan`, { method: 'POST', body: '{}' })
+
+    let list = null
+    const scanDeadline = Date.now() + 5000
+    while (Date.now() < scanDeadline) {
+      list = await (await fetch(`${base}/podwave/api/episodes`)).json()
+      const hit = list.items.filter((i) => i.title.startsWith('ep-only-tx') || i.title.startsWith('ep-both') || i.title.startsWith('ep-tr-only') || i.title.startsWith('ep-already-bi'))
+      if (!list.scan?.running && hit.length === 4) break
+      await new Promise((resolve) => setTimeout(resolve, 30))
+    }
+    const byTitle = new Map(list.items.map((item) => [item.title, item]))
+    const epOnlyTx = byTitle.get('ep-only-tx')
+    const epBoth = byTitle.get('ep-both')
+    const epTrOnly = byTitle.get('ep-tr-only')
+    const epAlreadyBi = byTitle.get('ep-already-bi')
+    assert.ok(epOnlyTx && epBoth && epTrOnly && epAlreadyBi)
+
+    await saveTranscript({
+      id: epTrOnly.id,
+      title: epTrOnly.title,
+      duration: 2,
+      model: 'test',
+      language: 'en',
+      text: 'This line already has text.',
+      lines: [{ id: 1, start: 0, end: 2, text: 'This line already has text.', translations: {} }],
+      partial: false,
+    })
+    await saveTranscript({
+      id: epAlreadyBi.id,
+      title: epAlreadyBi.title,
+      duration: 2,
+      model: 'test',
+      language: 'en',
+      text: 'Already bilingual.',
+      lines: [{ id: 1, start: 0, end: 2, text: 'Already bilingual.', translations: { zh: '已是双语。' } }],
+      providers: { zh: 'dsh' },
+      partial: false,
+    })
+
+    // 1. translate: false 时即使 autoAfterTranscribe: true 也只转写不翻译
+    const onlyTxRes = await fetch(`${base}/podwave/api/transcribe/batch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [epOnlyTx.id], translate: false }),
+    })
+    assert.equal(onlyTxRes.status, 200)
+    const onlyTxBody = await onlyTxRes.json()
+    assert.equal(onlyTxBody.queued, 1)
+    await waitJobsSettled(base, [epOnlyTx.id])
+    if (!onWindows) {
+      assert.equal(llmCalls, 0, 'translate: false 时不应触发自动翻译')
+      const txOnly = await readTranscript(epOnlyTx.id)
+      assert.equal(txOnly.lines[0].translations?.zh, undefined)
+    }
+
+    // 2. translate: true 时：即使关掉 autoAfterTranscribe，仍会把未听写的听写+翻译、已听写未翻译的只补翻、已有译文的跳过
+    updateSection('translate', { provider: 'dsh', dshRoute: '', target: 'zh', autoAfterTranscribe: false })
+    const asrBeforeBoth = asrCalls
+    const bothRes = await fetch(`${base}/podwave/api/transcribe/batch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [epBoth.id, epTrOnly.id, epAlreadyBi.id], translate: true, target: 'zh' }),
+    })
+    assert.equal(bothRes.status, 200)
+    const bothBody = await bothRes.json()
+    assert.equal(bothBody.queued, 2)
+    assert.equal(bothBody.skipped, 1)
+    assert.equal(bothBody.transcribeQueued, 1)
+    assert.equal(bothBody.translateQueued, 1)
+    assert.equal(bothBody.errors.length, 0)
+
+    const settled = await waitJobsSettled(base, [epBoth.id, epTrOnly.id])
+    assert.equal(settled.find((j) => j.episodeId === epTrOnly.id)?.status, 'done')
+    const trOnlyFresh = await readTranscript(epTrOnly.id)
+    assert.equal(trOnlyFresh.lines[0].translations?.zh, '中文译文1')
+
+    if (!onWindows) {
+      assert.equal(settled.find((j) => j.episodeId === epBoth.id)?.status, 'done')
+      assert.equal(asrCalls - asrBeforeBoth, 1, '已听写的单集只做补翻，不得重复调 ASR')
+      const bothFresh = await readTranscript(epBoth.id)
+      assert.equal(bothFresh.lines[0].translations?.zh, '中文译文1')
+
+      const listAfter = await (await fetch(`${base}/podwave/api/episodes`)).json()
+      const afterMap = new Map(listAfter.items.map((item) => [item.id, item]))
+      assert.equal(afterMap.get(epBoth.id).hasTranslation, true)
+      assert.equal(afterMap.get(epTrOnly.id).hasTranslation, true)
+      assert.deepEqual(afterMap.get(epBoth.id).translations, ['zh'])
+      assert.deepEqual(afterMap.get(epTrOnly.id).translations, ['zh'])
+    }
+
+    // 3. translate: true 但没有可用翻译模型时应快速失败（不重复刷多条错误）
+    dsh.setDshContext(null)
+    const failRes = await fetch(`${base}/podwave/api/transcribe/batch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [epOnlyTx.id, epAlreadyBi.id], translate: true, target: 'zh' }),
+    })
+    assert.equal(failRes.status, 200)
+    const failBody = await failRes.json()
+    assert.equal(failBody.queued, 0)
+    assert.equal(failBody.errors.length, 1)
+    assert.match(failBody.errors[0].error, /翻译模型/)
+  } finally {
+    stopAll()
+    dsh.setDshContext(null)
     hostServer.closeAllConnections?.()
     asrServer.closeAllConnections?.()
     await new Promise((resolve) => hostServer.close(resolve))

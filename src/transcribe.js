@@ -17,7 +17,7 @@ import { artifactByDir } from './catalog.js'
 import { assignSpeakers, diarizeInfo, runDiarization } from './diarize.js'
 import { resegmentLines } from './segment.js'
 import { closeLiveSpeakers, createLiveSpeakers } from './live-speaker.js'
-import { canTranslate, loadConfig as loadTranslateConfig, needsTranslation, translateItems } from './translate.js'
+import { canTranslate, loadConfig as loadTranslateConfig, needsTranslation, pendingTranslationLines, translateItems } from './translate.js'
 import { flushJobs, getJob, getJobFresh, jobKey, removeJob, upsertJob } from './jobs.js'
 import {
   audioFingerprint,
@@ -537,7 +537,8 @@ function pump() {
   if (active || !queue.length) return
   const item = queue.shift()
   active = { key: jobId(item.episode.id), episodeId: item.episode.id }
-  if (item.provider === 'api') runApiJob(item)
+  if (item.translateOnly) runTranslateOnlyJob(item)
+  else if (item.provider === 'api') runApiJob(item)
   else runJob(item)
 }
 
@@ -959,28 +960,58 @@ function applyLiveTranslations(lines, cache, target = preferredTranslateTarget()
   }
 }
 
+function assertTranslateReady() {
+  const config = loadTranslateConfig()
+  const provider = config.provider || 'dsh'
+  if (canTranslate(provider)) return { provider }
+  if (provider === 'api') {
+    throw Object.assign(new Error('还没有填 DeepSeek API key，请在设置里填写或切回 DSH 默认模型'), { status: 400 })
+  }
+  if (provider === 'local') {
+    throw Object.assign(new Error('本地翻译模型还没下载好，请在设置里安装或切回 DSH 默认模型'), { status: 503 })
+  }
+  throw Object.assign(new Error('当前没有可用的 DSH 翻译模型，请先在 DSH 登录账号或配置模型'), { status: 503 })
+}
+
 // 转写完成后自动翻译外语行：中文播客（目标为中文时）0ms 跳过；外语播客无缝衔接到双语字幕。
 // 翻译失败不影响已落盘的原文转写结果，用户可以随时重试。
-async function autoTranslateTranscript(episodeId, transcript, key) {
+async function autoTranslateTranscript(
+  episodeId,
+  transcript,
+  key,
+  {
+    skipTranslate = false,
+    forceTranslate = false,
+    targetOverride = '',
+    forceLines = false,
+    progressStart = 97,
+    progressSpan = 2.5,
+    throwOnError = false,
+  } = {},
+) {
+  if (skipTranslate) return { skipped: true }
   const config = loadTranslateConfig()
-  if (config.autoAfterTranscribe === false) return { skipped: true }
-  const target = preferredTranslateTarget()
-  if (!canTranslate(config.provider)) return { skipped: true }
-  const pending = (transcript.lines || []).filter((line) => needsTranslation(line, target) && !line.translations?.[target])
-  if (!pending.length) return { skipped: true }
+  if (!forceTranslate && config.autoAfterTranscribe === false) return { skipped: true }
+  const target = targetOverride === 'en' || targetOverride === 'zh' ? targetOverride : preferredTranslateTarget()
+  if (!canTranslate(config.provider)) {
+    if (throwOnError) assertTranslateReady()
+    return { skipped: true }
+  }
+  const pending = pendingTranslationLines(transcript.lines || [], target, { force: Boolean(forceLines) })
+  if (!pending.length) return { skipped: true, translated: 0, target }
 
   const useProvider = config.provider || 'dsh'
   let done = 0
   upsertJob({
     key,
     stage: 'translating',
-    progress: { done: 0, total: pending.length, percent: 97, unit: 'lines' },
+    progress: { done: 0, total: pending.length, percent: progressStart, unit: 'lines' },
   })
   try {
     const items = pending.map((line) => ({ id: line.id, text: line.text }))
     await translateItems(items, target, {
       provider: useProvider,
-      shouldContinue: () => !cancelRequested.has(key),
+      shouldContinue: () => !cancelRequested.has(key) && getJob(key)?.status !== 'cancelled',
       onBatch: async (batchMap) => {
         if (!batchMap.size) return
         for (const line of transcript.lines) {
@@ -992,7 +1023,7 @@ async function autoTranslateTranscript(episodeId, transcript, key) {
         }
         transcript.providers = { ...(transcript.providers || {}), [target]: useProvider }
         await saveTranscript(transcript)
-        const pct = Math.min(99.5, 97 + (done / Math.max(1, pending.length)) * 2.5)
+        const pct = Math.min(99.5, progressStart + (done / Math.max(1, pending.length)) * progressSpan)
         upsertJob({
           key,
           stage: 'translating',
@@ -1002,6 +1033,7 @@ async function autoTranslateTranscript(episodeId, transcript, key) {
     })
     return { translated: done, target, provider: useProvider }
   } catch (error) {
+    if (throwOnError) throw error
     console.warn(`[dsh-podwave] 自动翻译未完成 (${episodeId}, ${target}): ${error?.message || error}`)
     return { translated: done, target, error: error?.message || String(error) }
   }
@@ -1250,7 +1282,12 @@ async function runJob(item) {
       speakers,
     }
     await saveTranscript(transcript)
-    await autoTranslateTranscript(episode.id, transcript, key)
+    await autoTranslateTranscript(episode.id, transcript, key, {
+      skipTranslate: item.translate === false,
+      forceTranslate: item.translate === true,
+      targetOverride: item.translateTarget || '',
+      forceLines: Boolean(item.translate === true && item.forceLines),
+    })
     await rm(backup, { force: true }).catch(() => {})
     upsertJob({
       key,
@@ -1701,7 +1738,12 @@ async function runApiJob(item) {
     const final = apiTranscript(episode, plan, merged, speakers, source)
     if (realtime && liveTranslations.size) final.providers = { [liveTarget]: liveProvider }
     await saveTranscript(final)
-    await autoTranslateTranscript(episode.id, final, key)
+    await autoTranslateTranscript(episode.id, final, key, {
+      skipTranslate: item.translate === false,
+      forceTranslate: item.translate === true,
+      targetOverride: item.translateTarget || '',
+      forceLines: Boolean(item.translate === true && item.forceLines),
+    })
     await rm(backup, { force: true }).catch(() => {})
     upsertJob({
       key,
@@ -1745,9 +1787,112 @@ async function runApiJob(item) {
   }
 }
 
+async function runTranslateOnlyJob(item) {
+  const { episode, translateTarget, forceLines } = item
+  const key = jobId(episode.id)
+  try {
+    upsertJob({
+      key,
+      type: 'transcribe',
+      episodeId: episode.id,
+      episodeTitle: episode.title || '',
+      status: 'running',
+      stage: 'translating',
+      startedAt: Date.now(),
+      finishedAt: null,
+      error: null,
+      progress: { done: 0, total: 0, percent: 0, unit: 'lines' },
+      chunks: { total: 0, done: 0, current: null },
+    })
+    const transcript = await readTranscript(episode.id)
+    if (!transcript) throw new Error('字幕记录不存在')
+    const result = await autoTranslateTranscript(episode.id, transcript, key, {
+      forceTranslate: true,
+      targetOverride: translateTarget || '',
+      forceLines: Boolean(forceLines),
+      progressStart: 0,
+      progressSpan: 99,
+      throwOnError: true,
+    })
+    const disk = getJobFresh(key)
+    if (cancelRequested.has(key) || disk?.status === 'cancelled' || disk?.stage === 'cancelling') {
+      throw new Error('用户取消了翻译')
+    }
+    upsertJob({
+      key,
+      status: 'done',
+      stage: 'done',
+      finishedAt: Date.now(),
+      lineCount: (transcript.lines || []).length,
+      language: transcript.language,
+      error: null,
+      progress: { done: result?.translated || 0, total: result?.translated || 0, percent: 100, unit: 'lines' },
+    })
+  } catch (error) {
+    const disk = getJobFresh(key)
+    const cancelledOnDisk = disk?.status === 'cancelled' || disk?.stage === 'cancelling'
+    if (cancelRequested.has(key) || cancelledOnDisk) {
+      cancelRequested.delete(key)
+      upsertJob({ key, status: 'cancelled', stage: 'cancelled', finishedAt: Date.now(), error: '用户取消了翻译', pid: null })
+    } else {
+      upsertJob({
+        key,
+        status: 'error',
+        stage: 'error',
+        finishedAt: Date.now(),
+        error: error.message || String(error),
+      })
+    }
+  } finally {
+    cancelRequested.delete(key)
+    active = null
+    activeChild = null
+    upsertJob({ key, pid: null, orphan: false })
+    flushJobs()
+    pump()
+  }
+}
+
 // realtime=true：边播边转（12 秒小块、按播放头挑块、每块立刻出字幕/译文/说话人）。
 // 只有云端 API 支持这种走法；本地引擎是整段 batch 的，忽略 realtime 走普通流程。
-export async function startTranscription(episode, { force = false, resume = false, realtime = false } = {}) {
+export async function startTranscription(episode, { force = false, resume = false, realtime = false, translate, translateTarget = '' } = {}) {
+  const translateOpt = typeof translate === 'boolean' ? translate : undefined
+  const key = jobId(episode.id)
+  const currentJob = getJob(key)
+  if (currentJob && (currentJob.status === 'queued' || currentJob.status === 'running')) {
+    return { status: currentJob.status }
+  }
+
+  const existing = await readTranscript(episode.id)
+  // 实时跟播可能只跑了一半（partial），批量/手动整集转写也不能因为「已经有字幕」就跳过。
+  const halfDone = Boolean(existing && existing.partial)
+  if (existing && !force && !resume && !halfDone) {
+    if (translateOpt !== true) return { status: 'done', lines: existing.lines.length }
+    assertTranslateReady()
+    const resolvedTarget = translateTarget === 'en' || translateTarget === 'zh' ? translateTarget : preferredTranslateTarget()
+    const pending = pendingTranslationLines(existing.lines || [], resolvedTarget, { force: false })
+    if (!pending.length) return { status: 'done', lines: existing.lines.length, translated: true }
+    upsertJob({
+      key,
+      type: 'transcribe',
+      episodeId: episode.id,
+      episodeTitle: episode.title || '',
+      status: 'queued',
+      stage: 'queued',
+      translate: true,
+      translateTarget: resolvedTarget,
+      queuedAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+      error: null,
+      progress: { done: 0, total: pending.length, percent: 0, unit: 'lines' },
+      chunks: { total: 0, done: 0, current: null },
+    })
+    queue.push({ episode, translateOnly: true, translate: true, translateTarget: resolvedTarget, forceLines: false })
+    pump()
+    return { status: 'queued', mode: 'translate' }
+  }
+
   let info = runtimeInfo()
   // 云端优先复用 DSH 已接账号/凭证，也可在高级设置里自填 Key。
   if (info.provider === 'api' && !info.api.hasKey) {
@@ -1768,20 +1913,14 @@ export async function startTranscription(episode, { force = false, resume = fals
     if (!info.modelReady) throw Object.assign(new Error('转写模型未下载，请在设置里安装或检查模型目录'), { status: 503 })
   }
 
-  const key = jobId(episode.id)
-  const currentJob = getJob(key)
-  if (currentJob && (currentJob.status === 'queued' || currentJob.status === 'running')) {
-    return { status: currentJob.status }
+  let resolvedTarget = ''
+  if (translateOpt === true) {
+    assertTranslateReady()
+    resolvedTarget = translateTarget === 'en' || translateTarget === 'zh' ? translateTarget : preferredTranslateTarget()
   }
 
   const useRealtime = Boolean(realtime) && info.provider === 'api'
   const workRoot = useRealtime ? path.join(WORK_DIR, `${episode.id}-rt`) : path.join(WORK_DIR, episode.id)
-
-  const existing = await readTranscript(episode.id)
-  // 实时跟播可能只跑了一半（partial），批量/手动整集转写也不能因为「已经有字幕」就跳过。
-  const halfDone = Boolean(existing && existing.partial)
-  if (existing && !force && !resume && !halfDone) return { status: 'done', lines: existing.lines.length }
-
   const resumeWork = Boolean(resume || (useRealtime && halfDone)) && fs.existsSync(path.join(workRoot, 'results'))
   upsertJob({
     key,
@@ -1790,6 +1929,8 @@ export async function startTranscription(episode, { force = false, resume = fals
     episodeTitle: episode.title || '',
     status: 'queued',
     stage: 'queued',
+    translate: translateOpt,
+    translateTarget: resolvedTarget,
     queuedAt: Date.now(),
     startedAt: null,
     finishedAt: null,
@@ -1797,18 +1938,32 @@ export async function startTranscription(episode, { force = false, resume = fals
     progress: { done: 0, total: 0, percent: 0, unit: 'seconds' },
     chunks: { total: 0, done: 0, current: null },
   })
-  queue.push({ episode, provider: info.provider, realtime: useRealtime, force: Boolean(force) || !resumeWork, resume: resumeWork })
+  queue.push({
+    episode,
+    provider: info.provider,
+    realtime: useRealtime,
+    force: Boolean(force) || !resumeWork,
+    forceLines: Boolean(force),
+    resume: resumeWork,
+    translate: translateOpt,
+    translateTarget: resolvedTarget,
+  })
   pump()
-  return { status: 'queued' }
+  return { status: 'queued', mode: translateOpt === true ? 'transcribe+translate' : 'transcribe' }
 }
 
-export async function enqueueBatch(episodes, { force = false } = {}) {
-  const result = { queued: 0, skipped: 0, errors: [] }
+export async function enqueueBatch(episodes, { force = false, translate, target = '' } = {}) {
+  const result = { queued: 0, skipped: 0, transcribeQueued: 0, translateQueued: 0, errors: [] }
   for (const episode of episodes) {
     try {
-      const state = await startTranscription(episode, { force })
-      if (state.status === 'queued') result.queued += 1
-      else result.skipped += 1
+      const state = await startTranscription(episode, { force, translate, translateTarget: target })
+      if (state.status === 'queued') {
+        result.queued += 1
+        if (state.mode === 'translate') result.translateQueued += 1
+        else result.transcribeQueued += 1
+      } else {
+        result.skipped += 1
+      }
     } catch (error) {
       result.errors.push({ id: episode.id, error: error.message || String(error) })
       if (error?.status === 400 || error?.status === 409 || error?.status === 503) break
