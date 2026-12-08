@@ -57,6 +57,7 @@ function writeConfig(upstreamBase, { key = 'test-key' } = {}) {
   fs.writeFileSync(
     CONFIG,
     JSON.stringify({
+      transcribe: { provider: 'api', asrChannel: 'custom-api' },
       api: { base: upstreamBase, key, model: 'test-model' },
       // providerPinned：不然 loadConfig 会把 api 自动改回 dsh（0.11.53 的老配置迁移）
       translate: { provider: 'api', providerPinned: true, target: 'zh' },

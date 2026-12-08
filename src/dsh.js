@@ -426,15 +426,11 @@ export function resolveActiveAsrChannel(asrChannelPref = 'auto', { base = 'https
     return all.find((ch) => ch.id === pref && ch.ready) || null
   }
 
-  return (
-    all.find((ch) => ch.id === 'dsh-deepseek-account') ||
-    all.find((ch) => ch.id === 'dsh-deepseek-key') ||
-    all.find((ch) => ch.kind === 'dsh-speech' && ch.location === 'cloud') ||
-    all.find((ch) => ch.kind === 'dsh-openai' && ch.autoEligible) ||
-    customChannel ||
-    all.find((ch) => ch.kind === 'dsh-speech') ||
-    null
-  )
+  // 自动仅跟随宿主选中的确切语音模型。同供应商的对话模型不等于语音模型。
+  const selected = defaultDshSelection()
+  if (!selected) return null
+  return dshChannels.find((ch) => ch.ready && ch.kind === 'dsh-openai'
+    && ch.autoEligible && ch.providerId === selected.provider && ch.model === selected.model) || null
 }
 
 /**
@@ -476,8 +472,30 @@ export function toCanonicalPcmWav(buffer) {
   return out
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function backoffDelayMs(attempt, status, retryAfterHeader) {
+  if (status === 429) {
+    const sec = Number(retryAfterHeader)
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.max(500, Math.min(8000, Math.round(sec * 1000)))
+    }
+    return 900 * attempt + Math.floor(Math.random() * 200)
+  }
+  return 600 * attempt
 }
 
 function describeFailure(status, payload, kind) {
@@ -497,6 +515,7 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
   const ctx = dshContext
   if (!ctx || !channel) throw new Error('DSH 语音通道不可用')
 
+  if (signal?.aborted) throw new Error('用户取消了转写')
   if (channel.kind === 'dsh-speech') {
     const stt = ctx.get('speechToText')
     if (!stt) throw Object.assign(new Error('DSH 内置语音服务未就绪'), { status: 503 })
@@ -535,6 +554,8 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
 
   let lastError = null
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    if (signal?.aborted) throw new Error('用户取消了转写')
+    let retryDelay = 600 * attempt
     const form = new FormData()
     form.append('file', new Blob([bytes], { type: 'audio/wav' }), 'chunk.wav')
     if (channel.kind === 'dsh-openai') {
@@ -559,6 +580,7 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
         payload = null
       }
       if (!response.ok) {
+        retryDelay = backoffDelayMs(attempt, response.status, response.headers?.get?.('retry-after'))
         if (response.status === 401 && channel.kind === 'dsh-deepseek-account' && accountToken) {
           await accountSvc?.rejectToken?.(accountToken).catch(() => {})
         }
@@ -585,7 +607,8 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
       if (signal) signal.removeEventListener('abort', onAbort)
     }
     if (signal?.aborted) throw new Error('用户取消了转写')
-    if (attempt < MAX_ATTEMPTS) await sleep(600 * attempt)
+    if (attempt < MAX_ATTEMPTS) await sleep(retryDelay, signal)
+    if (signal?.aborted) throw new Error('用户取消了转写')
   }
   throw lastError || new Error('语音识别失败')
 }

@@ -761,7 +761,7 @@ export default function App() {
       const displayMode = ['original', 'bilingual', 'translation'].includes(info.displayMode) ? info.displayMode : 'bilingual'
       setLiveDisplayMode(displayMode)
       if (!info.ready) {
-        throw new Error('当前没有可用的线上语音识别通道。请先在 DSH 登录 DeepSeek 账号，或在「设置 → 播客」检查转写通道')
+        throw new Error(info.error || '所选语音识别通道不可用，请检查 Podwave 设置')
       }
       // 记住的上次设备优先；没有就挑一个最像「系统声音」的（BlackHole / VB-Cable 之类）。
       let deviceId = info.deviceId || ''
@@ -1036,6 +1036,22 @@ export default function App() {
   }, [trJob.status, trTarget, flash])
 
   const activeJobs = useMemo(() => jobs.filter((job) => job.status === 'queued' || job.status === 'running'), [jobs])
+  const runningJobsCount = useMemo(() => jobs.filter((job) => job.status === 'running').length, [jobs])
+  const queuedJobsCount = useMemo(() => jobs.filter((job) => job.status === 'queued').length, [jobs])
+  const displayJobs = useMemo(() => {
+    const rank = (status) => (status === 'running' ? 0 : status === 'queued' ? 1 : 2)
+    return [...jobs].sort((a, b) => {
+      const ra = rank(a.status)
+      const rb = rank(b.status)
+      if (ra !== rb) return ra - rb
+      if (ra <= 1) {
+        const diff = (a.queuedAt || a.startedAt || 0) - (b.queuedAt || b.startedAt || 0)
+        if (diff !== 0) return diff
+        return String(a.key || '').localeCompare(String(b.key || ''))
+      }
+      return (b.updatedAt || 0) - (a.updatedAt || 0)
+    })
+  }, [jobs])
   const hasActiveJobs = activeJobs.length > 0
 
   const refreshJobs = useCallback(async () => {
@@ -1059,11 +1075,11 @@ export default function App() {
     return () => { cancelled = true; clearInterval(timer) }
   }, [jobsOpen, hasActiveJobs])
 
-  // 队列里有转写任务新完成时刷新列表，让「字幕」标记和未听写数量及时更新。
+  // 队列里有转写或翻译任务新完成时刷新列表，让「字幕 / 译文」标记和未处理数量及时更新。
   useEffect(() => {
     const doneKeys = new Set(
       jobs
-        .filter((job) => job.type === 'transcribe' && job.status === 'done')
+        .filter((job) => (job.type === 'transcribe' || job.type === 'translate') && job.status === 'done')
         .map((job) => `${job.key}:${job.finishedAt || ''}`),
     )
     if (prevDoneTxRef.current === null) {
@@ -1170,15 +1186,25 @@ export default function App() {
   const jobAction = useCallback(async (job, action) => {
     try {
       if (action === 'cancel') {
-        const res = await sendJSON(`${API}/episodes/${job.episodeId}/transcribe/cancel`, 'POST', {})
-        if (res?.status === 'none') flash('这个任务已经不在队列里了')
-        else flash(res?.status === 'cancelling' ? '正在取消转写…' : '已取消转写')
+        if (job.type === 'translate') {
+          const res = await sendJSON(`${API}/episodes/${job.episodeId}/translate/cancel`, 'POST', { target: job.target || 'zh' })
+          if (res?.status === 'none') flash('这个任务已经不在队列里了')
+          else flash('已取消翻译')
+        } else {
+          const res = await sendJSON(`${API}/episodes/${job.episodeId}/transcribe/cancel`, 'POST', {})
+          if (res?.status === 'none') flash('这个任务已经不在队列里了')
+          else flash(res?.status === 'cancelling' ? '正在取消转写…' : '已取消转写')
+        }
       } else if (action === 'retry') {
-        await sendJSON(`${API}/episodes/${job.episodeId}/transcribe`, 'POST', {
-          resume: true,
-          ...(typeof job.translate === 'boolean' ? { translate: job.translate } : {}),
-          ...(job.translateTarget ? { target: job.translateTarget } : {}),
-        })
+        if (job.type === 'translate') {
+          await sendJSON(`${API}/episodes/${job.episodeId}/translate`, 'POST', { target: job.target || 'zh' })
+        } else {
+          await sendJSON(`${API}/episodes/${job.episodeId}/transcribe`, 'POST', {
+            resume: true,
+            ...(typeof job.translate === 'boolean' ? { translate: job.translate } : {}),
+            ...(job.translateTarget ? { target: job.translateTarget } : {}),
+          })
+        }
       } else if (action === 'clear') await sendJSON(`${API}/jobs`, 'DELETE', { key: job.key })
     } catch (err) {
       flash(`操作失败：${err.message}`)
@@ -1205,7 +1231,7 @@ export default function App() {
         setError(reason)
         flash(reason)
       } else {
-        flash(`已排队 ${res.queued} 集${res.skipped ? `，跳过 ${res.skipped} 集` : ''}${res.errors?.length ? `，失败 ${res.errors.length} 集` : ''}`)
+        flash(`已启动 ${res.queued} 集任务${res.skipped ? `，跳过 ${res.skipped} 集` : ''}${res.errors?.length ? `，失败 ${res.errors.length} 集` : ''}`)
       }
       setSelected([])
       setBatchMode(false)
@@ -1567,13 +1593,21 @@ export default function App() {
   )
   const folderTranslateTarget = trTarget === 'en' ? 'en' : (trConfig?.target === 'en' ? 'en' : 'zh')
   const folderTranslateLabel = folderTranslateTarget === 'en' ? '英文' : '中文'
+  const activeTranslateIds = useMemo(
+    () => new Set(
+      activeJobs
+        .filter((job) => job.type === 'translate' && (job.target || 'zh') === folderTranslateTarget)
+        .map((job) => job.episodeId),
+    ),
+    [activeJobs, folderTranslateTarget],
+  )
   const folderTranslatePendingItems = useMemo(
     () => folderScopeItems.filter((item) => {
-      if (activeTranscribeIds.has(item.id)) return false
+      if (activeTranscribeIds.has(item.id) || activeTranslateIds.has(item.id)) return false
       if (!item.hasTranscript || item.partialTranscript) return true
       return !(item.translations || []).includes(folderTranslateTarget)
     }),
-    [folderScopeItems, activeTranscribeIds, folderTranslateTarget],
+    [folderScopeItems, activeTranscribeIds, activeTranslateIds, folderTranslateTarget],
   )
   const detailItem = detailId ? (items.find((item) => item.id === detailId) || (current?.id === detailId ? current : null)) : null
   const subline = loading
@@ -2536,7 +2570,7 @@ export default function App() {
     const costTip = cloud ? '走云端语音识别，按音频时长计费。' : '走本地模型转写，不花钱但会占用 CPU/GPU。'
     if (folderPendingItems.length > 0) {
       const skippedCount = folderScopeItems.length - folderPendingItems.length
-      const lines = [`将「${viewTitle}」下还没听写的 ${folderPendingItems.length} 集加入转写队列？`]
+      const lines = [`将「${viewTitle}」下还没听写的 ${folderPendingItems.length} 集${cloud ? '并行听写' : '加入转写队列'}？`]
       if (skippedCount > 0) lines.push(`已有字幕或已在队列中的 ${skippedCount} 集会自动跳过。`)
       lines.push('', costTip)
       const ok = await askConfirm({
@@ -2593,13 +2627,13 @@ export default function App() {
       const needTranscribeCount = folderTranslatePendingItems.filter((item) => !item.hasTranscript || item.partialTranscript).length
       const needTranslateOnlyCount = folderTranslatePendingItems.length - needTranscribeCount
       const skippedCount = folderScopeItems.length - folderTranslatePendingItems.length
-      const lines = [`将「${viewTitle}」下待处理的 ${folderTranslatePendingItems.length} 集加入队列（目标语言：${folderTranslateLabel}）？`]
+      const lines = [`将「${viewTitle}」下待处理的 ${folderTranslatePendingItems.length} 集加入${asrCloud || !trLocal ? '并行' : ''}队列（目标语言：${folderTranslateLabel}）？`]
       if (needTranscribeCount > 0 && needTranslateOnlyCount > 0) {
-        lines.push(`其中 ${needTranscribeCount} 集先听写再翻译，${needTranslateOnlyCount} 集已有字幕将直接补翻。`)
+        lines.push(`其中 ${needTranscribeCount} 集听写并自动翻译，${needTranslateOnlyCount} 集已有字幕将直接${trLocal ? '依次' : '并行'}补翻。`)
       } else if (needTranscribeCount > 0) {
-        lines.push(`共 ${needTranscribeCount} 集将依次完成听写并自动翻译成${folderTranslateLabel}。`)
+        lines.push(`共 ${needTranscribeCount} 集将${asrCloud ? '并行' : '依次'}完成听写并自动翻译成${folderTranslateLabel}。`)
       } else {
-        lines.push(`这 ${needTranslateOnlyCount} 集已有字幕，将只补翻成${folderTranslateLabel}，不重复听写。`)
+        lines.push(`这 ${needTranslateOnlyCount} 集已有字幕，将只${trLocal ? '依次' : '并行'}补翻成${folderTranslateLabel}，不重复听写。`)
       }
       if (skippedCount > 0) lines.push(`已有字幕和译文或已在队列中的 ${skippedCount} 集会自动跳过。`)
       lines.push('', costTip)
@@ -2693,6 +2727,28 @@ export default function App() {
     return Math.min(100, Math.max(0, (saved.position / item.duration) * 100))
   }
 
+  const renderGlobalTools = () => (
+    <>
+      <button
+        className={`tool-btn ${liveStatus !== 'idle' ? 'is-on is-live' : ''}`}
+        onClick={() => {
+          if (liveStatus === 'idle') startLive()
+          else if (liveStatus === 'listening') stopLive()
+          else if (liveStatus === 'asking') finishLive(false)
+        }}
+        disabled={liveStatus === 'starting' || liveStatus === 'saving'}
+        title={liveStatus === 'idle' ? '实时字幕：听系统正在播放的声音（YouTube、直播、会议都能用）' : '停止并关闭实时字幕'}
+      >
+        <span className="live-dot" aria-hidden="true" />
+        <span>{liveStatus === 'starting' ? '打开字幕窗…' : liveStatus === 'saving' ? '正在停止…' : liveStatus !== 'idle' ? '停止字幕' : '实时字幕'}</span>
+      </button>
+      <button className={`tool-btn ${jobsOpen ? 'is-on' : ''}`} onClick={() => setJobsOpen((value) => !value)} title="转写任务">
+        <Icon name="tasks" size={14} />
+        <span>任务{activeJobs.length ? ` ${activeJobs.length}` : ''}</span>
+      </button>
+    </>
+  )
+
   const renderScopeBatchActions = (scopeUnit) => (
     <div className="folder-bar-actions">
       {folderScopeItems.length > 0 ? (
@@ -2778,7 +2834,7 @@ export default function App() {
         <div className="brand">
           <span className="brand-mark"><Icon name="wave" size={16} /></span>
           <span className="brand-name">Podwave</span>
-          <span className="brand-version">0.17</span>
+          <span className="brand-version">0.18</span>
           <button className="icon-btn brand-collapse" title="收起侧边栏" onClick={toggleNav}>
             <Icon name="chevron-left" size={16} />
           </button>
@@ -3162,54 +3218,61 @@ export default function App() {
       </aside>
 
       <main className="main">
-        <header className="topbar">
-          <div>
-            <h1>{viewTitle}</h1>
-            <p className="subline">{subline}</p>
-          </div>
-          <div className="tools">
-            <button
-              className="tool-btn"
-              onClick={() => setAddOpen(true)}
-              title="添加与管理本地播客文件夹"
-            >
-              <Icon name="folder-plus" size={15} />
-              <span>管理文件夹</span>
-            </button>
-            <button
-              className={`tool-btn ${liveStatus !== 'idle' ? 'is-on is-live' : ''}`}
-              onClick={() => {
-                if (liveStatus === 'idle') startLive()
-                else if (liveStatus === 'listening') stopLive()
-                else if (liveStatus === 'asking') finishLive(false)
-              }}
-              disabled={liveStatus === 'starting' || liveStatus === 'saving'}
-              title={liveStatus === 'idle' ? '实时字幕：听系统正在播放的声音（YouTube、直播、会议都能用）' : '停止并关闭实时字幕'}
-            >
-              <span className="live-dot" aria-hidden="true" />
-              <span>{liveStatus === 'starting' ? '打开字幕窗…' : liveStatus === 'saving' ? '正在停止…' : liveStatus !== 'idle' ? '停止字幕' : '实时字幕'}</span>
-            </button>
-            <button className={`tool-btn ${jobsOpen ? 'is-on' : ''}`} onClick={() => setJobsOpen((value) => !value)} title="转写任务">
-              <Icon name="tasks" size={16} />
-              <span>任务{activeJobs.length ? ` ${activeJobs.length}` : ''}</span>
-            </button>
-            <button className={`tool-btn ${batchMode ? 'is-on' : ''}`} onClick={() => { setBatchMode((value) => !value); setSelected([]) }} title="批量选择">
-              <Icon name="check" size={16} />
-              <span>选择</span>
-            </button>
-            <label className="search">
-              <Icon name="search" size={16} />
-              <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索单集或节目" />
-            </label>
-            <select className="sort" value={sort} onChange={(event) => setSort(event.target.value)}>
-              <option value="recent">最近添加</option>
-              <option value="title">标题</option>
-              <option value="duration">时长</option>
-            </select>
-          </div>
-        </header>
+        {detailItem ? (
+          <header className="topbar is-detail">
+            <div className="topbar-detail-left">
+              <button type="button" className="back-link" onClick={() => setDetailId(null)}>← {viewTitle}</button>
+              <span className="topbar-sep" aria-hidden="true">/</span>
+              <span className="detail-count" title={`${detailItem.artist}${detailItem.album ? ` · ${detailItem.album}` : ''}`}>
+                {detailItem.artist}{detailItem.album ? ` · ${detailItem.album}` : ''}
+              </span>
+            </div>
+            <div className="tools is-detail">
+              {renderGlobalTools()}
+            </div>
+          </header>
+        ) : (
+          <header className="topbar">
+            <div className="topbar-title">
+              <h1>{viewTitle}</h1>
+              <span className="subline">{subline}</span>
+            </div>
+            <div className="tools">
+              <div className="tools-actions">
+                <button
+                  className="tool-btn"
+                  onClick={() => setAddOpen(true)}
+                  title="添加与管理本地播客文件夹"
+                >
+                  <Icon name="folder-plus" size={14} />
+                  <span>目录</span>
+                </button>
+                {renderGlobalTools()}
+                {view !== 'xyz' && view !== 'live' ? (
+                  <button className={`tool-btn ${batchMode ? 'is-on' : ''}`} onClick={() => { setBatchMode((value) => !value); setSelected([]) }} title="批量选择">
+                    <Icon name="check" size={14} />
+                    <span>选择</span>
+                  </button>
+                ) : null}
+              </div>
+              {view !== 'xyz' && view !== 'live' ? (
+                <div className="tools-query">
+                  <label className="search">
+                    <Icon name="search" size={14} />
+                    <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索单集…" />
+                  </label>
+                  <select className="sort" value={sort} onChange={(event) => setSort(event.target.value)} aria-label="排序方式">
+                    <option value="recent">最近添加</option>
+                    <option value="title">标题</option>
+                    <option value="duration">时长</option>
+                  </select>
+                </div>
+              ) : null}
+            </div>
+          </header>
+        )}
 
-        {batchMode ? (
+        {batchMode && !detailItem ? (
           <div className="batch-bar">
             <span>已选 {selected.length} 集</span>
             <button className="btn ghost" onClick={() => setSelected(visible.map((item) => item.id))}>全选当前</button>
@@ -3237,6 +3300,13 @@ export default function App() {
                   >
                     转写选中的
                   </MenuAction>
+                  <MenuAction
+                    hint={`${selected.length} 集`}
+                    disabled={!selected.length}
+                    onSelect={() => { close(); submitBatch(selected, { translate: true, target: folderTranslateTarget, openJobs: true }) }}
+                  >
+                    听写并翻译选中的
+                  </MenuAction>
                 </>
               )}
             </PopMenu>
@@ -3253,10 +3323,6 @@ export default function App() {
 
         {detailItem ? (
           <>
-            <div className="detail-top">
-              <button className="back-link" onClick={() => setDetailId(null)}>← 全部单集</button>
-              <span className="detail-count">{detailItem.artist}{detailItem.album ? ` · ${detailItem.album}` : ''}</span>
-            </div>
             <div className="episode-view" style={leftWidth ? { '--episode-left-w': `${leftWidth}px` } : undefined}>
               <div className="episode-left" ref={leftRef}>
                 <div className="episode-cover">
@@ -3373,7 +3439,7 @@ export default function App() {
                   onTranslate={startTranslate}
                   onRetranslate={retranslateAll}
                   onRetranslateLine={retranslateLine}
-                  onOpenSettings={() => flash('请在 DSH 左侧「设置 → 播客」中一键调整方案与选项')}
+                  onOpenSettings={() => flash('请在 DSH 左侧「设置 → Podwave」中一键调整方案与选项')}
                 />
               </div>
               ) : null}
@@ -3748,21 +3814,25 @@ export default function App() {
           onTranslate={startTranslate}
           onRetranslate={retranslateAll}
           onRetranslateLine={retranslateLine}
-          onOpenSettings={() => flash('请在 DSH 左侧「设置 → 播客」中一键调整方案与选项')}
+          onOpenSettings={() => flash('请在 DSH 左侧「设置 → Podwave」中一键调整方案与选项')}
         />
       ) : null}
 
       {jobsOpen ? (
         <section className="jobs-panel">
           <header className="jobs-head">
-            <h3>转写任务</h3>
+            <h3>
+              任务
+              {runningJobsCount ? ` · ${runningJobsCount} 进行中` : ''}
+              {queuedJobsCount ? ` · ${queuedJobsCount} 排队` : ''}
+            </h3>
             <button className="mini-link" onClick={() => setJobsOpen(false)}>关闭</button>
           </header>
           <div className="jobs-body">
-            {jobs.length === 0 ? (
+            {displayJobs.length === 0 ? (
               <p className="jobs-empty">还没有任务。点「转写字幕」，或在下面批量转写未转写的单集。</p>
             ) : (
-              jobs.map((job) => (
+              displayJobs.map((job) => (
                 <div key={job.key} className={`job-row job-${job.status}`}>
                   <div className="job-main">
                     <span className="job-title">{job.episodeTitle || job.episodeId}</span>

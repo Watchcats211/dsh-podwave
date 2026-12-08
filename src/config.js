@@ -79,23 +79,27 @@ export const CONFIG_DEFAULTS = {
     target: 'zh',
     // 外语单集转写完成后自动翻译（中文内容自动跳过，无需用户再点一次翻译）。
     autoAfterTranscribe: true,
+    // 并发单集翻译上限（云端 / DSH 生效，本地模型自动单任务）。
+    concurrency: 6,
   },
   // 默认模型绝不能写死 MLX：那套模型 platform 是 darwin-arm64，Windows 装不了。
   // dir 为空表示用默认目录（<数据目录>/models）；用户改过则存绝对路径。
   get models() {
     return { dir: '', ...cachedDefaultModels() }
   },
-  // 转写默认走云端 API：装好插件、直接复用 DSH 已接账号/凭证就能用，不用先下载 2.4G 模型。
+  // 转写默认使用接口模式；不自动切换到其他通道。
   // 想省钱可以在设置里切成本地模型（provider: 'local'，需要先一键安装运行时和模型）。
   transcribe: {
     provider: 'api',
-    // auto = 自动复用 DSH 已登录账号/凭证/内置语音；也可指定具体通道 id。
+    // auto = 仅跟随同一供应商和模型 ID 对应的已知语音通道。
     asrChannel: 'auto',
     hotwords: [],
     chunkMinutes: 1,
     diarize: true,
     // 边播边出字幕：播放某集时自动用小段滚动转写，字幕/译文/说话人跟着播放进度出现。
     realtime: true,
+    // 并发单集转写上限（云端通道生效，本地模型自动单任务）。
+    concurrency: 6,
   },
   import: { mode: 'copy' },
   // 实时字幕（听系统声音，比如 YouTube、直播、会议）。音频在前端采集，这里只记偏好：

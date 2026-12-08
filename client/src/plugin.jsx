@@ -30,7 +30,7 @@ function apply(ctx) {
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: 'podwave' }, PodwavePage))
   ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
-      { name: 'settings.section', id: 'podwave', order: 40, label: () => '播客' },
+      { name: 'settings.section', id: 'podwave', order: 40, label: () => 'Podwave' },
       SettingsPage,
     ),
   )
@@ -46,22 +46,22 @@ function apply(ctx) {
     if (hide && !style) {
       style = document.createElement('style')
       style.id = STYLE_ID
-      style.textContent = 'button[aria-label="播客"]{display:none!important}'
+      style.textContent = 'button[aria-label="Podwave"]{display:none!important}'
       document.head.appendChild(style)
     } else if (!hide && style) {
       style.remove()
     }
   }
-  // 把「播客」放进 DSH 的侧栏面板列表。
+  // 把「Podwave」放进 DSH 的侧栏面板列表。
   //
   // 必须在 inject('sidebar.panellist') 里注册：冷启动时插件的客户端半片可能比侧栏
-  // 那个槽先就绪，直接 register 会被静默丢掉 —— 表现就是重启后侧栏里没有播客，
+  // 那个槽先就绪，直接 register 会被静默丢掉 —— 表现就是重启后侧栏里没有 Podwave，
   // 而把插件关掉再打开（热重载）又会出现。这个 bug 在 0.11.57 上线后才暴露。
   ctx.slots.inject('sidebar.panellist', () => {
     navInjected = true
     if (!navWanted || navEntry) return undefined
     navEntry = ctx.slots.register(
-      { name: 'sidebar.panellist', id: 'podwave', order: 8, label: () => '播客' },
+      { name: 'sidebar.panellist', id: 'podwave', order: 8, label: () => 'Podwave' },
       PodcastIcon,
     )
     navMounted = true
@@ -77,7 +77,7 @@ function apply(ctx) {
     // 槽已经就绪但之前因为配置没显示：现在补注册。
     if (show && navInjected && !navEntry) {
       navEntry = ctx.slots.register(
-        { name: 'sidebar.panellist', id: 'podwave', order: 8, label: () => '播客' },
+        { name: 'sidebar.panellist', id: 'podwave', order: 8, label: () => 'Podwave' },
         PodcastIcon,
       )
       navMounted = true

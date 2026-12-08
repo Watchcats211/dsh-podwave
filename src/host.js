@@ -75,6 +75,7 @@ import {
   readTranscript,
   runtimeInfo,
   startTranscription,
+  syncTranscribeConcurrency,
   TRANSCRIPTS_DIR,
   stopAll,
   toMarkdown,
@@ -115,7 +116,7 @@ import { listJobs, removeJob, upsertJob, getJob } from './jobs.js'
 import { scan as scanSetup, plan as planSetup, install as installSetup, cancelSetup, setupJob, llamaBinary, verify as verifySetup } from './setup.js'
 import { getSection, platformDefaults, updateSection } from './config.js'
 import { diarizeInfo } from './diarize.js'
-import { closeLocalTranslator, getTranslationState, listApiModels, publicConfig, saveConfig, setDshContext, startTranslation, translateLine } from './translate.js'
+import { cancelTranslation, closeLocalTranslator, getTranslationState, listApiModels, publicConfig, saveConfig, setDshContext, startTranslation, stopAllTranslations, translateLine } from './translate.js'
 import { ensureDshAsrReady, listDshModels } from './dsh.js'
 import { asrApiConfig } from './asr-api.js'
 import { listModels, loadModelConfig, modelsDir, modelsMoveState, modelsSummary, removeModel, saveModelConfig, setModelsDir, setWorkspaceRoots, getWorkspaceRoot } from './models.js'
@@ -1395,8 +1396,12 @@ async function route(ctx, req, res) {
       if (Number.isFinite(Number(body?.chunkMinutes))) patch.chunkMinutes = Math.max(1, Math.min(60, Number(body.chunkMinutes)))
       if (typeof body?.diarize === 'boolean') patch.diarize = body.diarize
       if (typeof body?.realtime === 'boolean') patch.realtime = body.realtime
+      if (Number.isFinite(Number(body?.concurrency))) {
+        patch.concurrency = Math.max(1, Math.min(12, Math.round(Number(body.concurrency))))
+      }
       if (!Object.keys(patch).length) return json(res, 400, { error: '没有可保存的设置' })
       const saved = updateSection('transcribe', patch)
+      syncTranscribeConcurrency()
       await ensureDshAsrReady()
       return json(res, 200, { ...saved, runtime: runtimeInfo() })
     }
@@ -1664,6 +1669,9 @@ async function route(ctx, req, res) {
       if (typeof body?.apiKey === 'string') patch.apiKey = body.apiKey.trim()
       if (typeof body?.apiBase === 'string' && body.apiBase.trim()) patch.apiBase = body.apiBase.trim()
       if (typeof body?.apiModel === 'string' && body.apiModel.trim()) patch.apiModel = body.apiModel.trim()
+      if (Number.isFinite(Number(body?.concurrency))) {
+        patch.concurrency = Math.max(1, Math.min(12, Math.round(Number(body.concurrency))))
+      }
       saveConfig(patch)
       return json(res, 200, publicConfig())
     }
@@ -1694,6 +1702,15 @@ async function route(ctx, req, res) {
     } catch (error) {
       return json(res, error.status || 500, { error: String(error.message || error) })
     }
+  }
+
+  const translateCancelMatch = /^api\/episodes\/([^/]+)\/translate\/cancel$/.exec(routePath)
+  if (translateCancelMatch && method === 'POST') {
+    const id = decodeURIComponent(translateCancelMatch[1])
+    if (!findEpisode(id) && !isXyzId(id)) return json(res, 404, { error: '单集不存在' })
+    const body = await readJson(req)
+    const target = body?.target === 'en' ? 'en' : 'zh'
+    return json(res, 200, cancelTranslation(id, target))
   }
 
   const translateMatch = /^api\/episodes\/([^/]+)\/translate$/.exec(routePath)
@@ -1836,7 +1853,7 @@ async function route(ctx, req, res) {
     await ensureDshAsrReady()
     const ready = liveReady()
     if (!ready.ready) {
-      return json(res, 400, { error: '当前没有可用的语音识别通道：请先在 DSH 登录账号，或在设置里填写 DeepSeek API key' })
+      return json(res, 400, { error: ready.error })
     }
     // 同一时刻只跑一路：两路音频抢同一个覆盖层没有意义，直接把现有会话交回去。
     const existing = publicLiveSession(openLiveSession())
@@ -1874,7 +1891,8 @@ async function route(ctx, req, res) {
     const action = String(body?.action || 'start')
     if (action === 'start') {
       await ensureDshAsrReady()
-      if (!liveReady().ready) return json(res, 400, { ok: false, error: '当前没有可用的语音识别通道：请先在 DSH 登录账号，或在设置里填写 DeepSeek API key' })
+      const ready = liveReady()
+      if (!ready.ready) return json(res, 400, { ok: false, error: ready.error })
       const existing = openLiveSession()
       const displayMode = String(body?.displayMode || (getSection('live') || {}).displayMode || 'bilingual')
       const session = existing || startLiveSession({ target: String(body?.target || (getSection('translate') || {}).target || 'zh'), displayMode })
@@ -2116,6 +2134,7 @@ export default {
     )
     ctx.effect(() => () => {
       stopAll()
+      stopAllTranslations()
       closeLiveSpeakers()
       closeLocalTranslator()
       stopDraftWorker()

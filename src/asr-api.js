@@ -8,7 +8,7 @@
 // 切片、并发、落盘、合并都留在 transcribe.js 里，和本地引擎复用同一套流程。
 import fs from 'node:fs'
 import { getSection } from './config.js'
-import { ensureDshAsrReady, getDshAsrSnapshot, resolveActiveAsrChannel, transcribeViaDshChannel } from './dsh.js'
+import { defaultDshSelection, ensureDshAsrReady, getDshAsrSnapshot, resolveActiveAsrChannel, transcribeViaDshChannel } from './dsh.js'
 
 export const API_ASR_PATH = '/v1/tools/asr'
 // 官方要求 ≤120 秒。留 20 秒余量：切片是按容器时间戳切的，
@@ -69,8 +69,17 @@ export function asrApiConfig() {
     kind: ch.kind,
     label: ch.label,
     ready: Boolean(ch.ready),
+    ...(ch.location ? { location: ch.location } : {}),
   }))
   const active = resolveActiveAsrChannel(asrChannel, { base, key })
+  const selection = asrChannel === 'auto' ? defaultDshSelection() : null
+  const error = active ? null : asrChannel === 'auto'
+    ? selection
+      ? `DSH 所选模型「${selection.label}」没有匹配的语音识别通道。请在 Podwave 设置中明确选择转写通道或本地模型；不会自动改用 DeepSeek 官方 ASR。`
+      : '请在 Podwave 设置中明确选择语音识别通道（含自定义 API key 通道）或本地模型。'
+    : asrChannel === 'custom-api'
+      ? '所选自定义语音识别通道没有配置 API key，不会切换到其他通道。'
+      : `所选语音识别通道「${asrChannel}」不可用，请检查通道和凭证；不会切换到其他通道。`
   return {
     base,
     url: `${base}${API_ASR_PATH}`,
@@ -78,7 +87,10 @@ export function asrApiConfig() {
     hasKey: Boolean(active),
     ready: Boolean(active),
     asrChannel,
-    activeChannel: active ? { id: active.id, kind: active.kind, label: active.label } : null,
+    error,
+    activeChannel: active
+      ? { id: active.id, kind: active.kind, label: active.label, ...(active.location ? { location: active.location } : {}) }
+      : null,
     channels,
   }
 }
@@ -95,8 +107,30 @@ function describeFailure(status, payload) {
   return `语音识别失败（HTTP ${status}）`
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function backoffDelayMs(attempt, status, retryAfterHeader) {
+  if (status === 429) {
+    const sec = Number(retryAfterHeader)
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.max(500, Math.min(8000, Math.round(sec * 1000)))
+    }
+    return 900 * attempt + Math.floor(Math.random() * 200)
+  }
+  return 600 * attempt
 }
 
 /**
@@ -104,30 +138,31 @@ function sleep(ms) {
  * @returns {Promise<{text: string, durationMs: number}>}
  */
 export async function transcribeChunk(file, config = asrApiConfig(), { signal } = {}) {
-  let active = null
-  if (config?.activeChannel) {
-    active = resolveActiveAsrChannel(config.activeChannel.id, { base: config.base, key: config.key })
-  }
-  if (!active && !config?.hasKey) {
+  if (!config.activeChannel) {
     await ensureDshAsrReady()
     const fresh = asrApiConfig()
-    active = resolveActiveAsrChannel(fresh.asrChannel, { base: fresh.base, key: fresh.key })
-    if (active) config = fresh
+    // 请求等待通道发现时，不允许 UI 改动把它转发到另一条线路。
+    if (fresh.asrChannel === config.asrChannel && fresh.error === null && config.asrChannel !== 'auto') config = fresh
   }
-  if (!active && !config?.hasKey) {
-    throw Object.assign(new Error('当前没有可用的语音识别通道：请先在 DSH 登录账号或配置模型，或在高级设置里填写 DeepSeek API key'), { status: 400 })
+  const active = config.activeChannel
+    ? resolveActiveAsrChannel(config.activeChannel.id, { base: config.base, key: config.key })
+    : null
+  if (!active) {
+    throw Object.assign(new Error(config.error || '所选语音识别通道已不可用，不会切换到其他通道。'), { status: 400 })
   }
   const bytes = await fs.promises.readFile(file)
   if (!bytes.length) throw new Error('音频块是空的')
   if (bytes.length > API_MAX_BYTES) {
     throw new Error(`音频块 ${(bytes.length / 1024 / 1024).toFixed(1)} MB，超过接口的 8 MB 上限`)
   }
-  if (active && active.kind !== 'custom-api') {
+  if (active.kind !== 'custom-api') {
     return transcribeViaDshChannel(active, bytes, { signal })
   }
 
   let lastError = null
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    if (signal?.aborted) throw new Error('用户取消了转写')
+    let retryDelay = 600 * attempt
     const form = new FormData()
     form.append('file', new Blob([bytes], { type: 'audio/wav' }), 'chunk.wav')
     const controller = new AbortController()
@@ -149,6 +184,7 @@ export async function transcribeChunk(file, config = asrApiConfig(), { signal } 
         payload = null
       }
       if (!response.ok) {
+        retryDelay = backoffDelayMs(attempt, response.status, response.headers?.get?.('retry-after'))
         const error = Object.assign(new Error(describeFailure(response.status, payload)), { status: response.status })
         // 4xx 里只有 429 值得重试，其余（key 错、余额空、参数错）重试也没用。
         if (response.status !== 429 && response.status < 500) throw error
@@ -173,7 +209,8 @@ export async function transcribeChunk(file, config = asrApiConfig(), { signal } 
       if (signal) signal.removeEventListener('abort', onAbort)
     }
     if (signal?.aborted) throw new Error('用户取消了转写')
-    if (attempt < MAX_ATTEMPTS) await sleep(600 * attempt)
+    if (attempt < MAX_ATTEMPTS) await sleep(retryDelay, signal)
+    if (signal?.aborted) throw new Error('用户取消了转写')
   }
   throw lastError || new Error('语音识别失败')
 }

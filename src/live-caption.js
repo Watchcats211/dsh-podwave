@@ -12,7 +12,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { DATA_DIR } from './state.js'
-import { asrApiConfig, buildApiLines, transcribeChunk } from './asr-api.js'
+import { asrApiConfig, asrProvider, buildApiLines, transcribeChunk } from './asr-api.js'
 import { needsTranslation, translateItems } from './translate.js'
 
 export const LIVE_DIR = path.join(DATA_DIR, 'live')
@@ -31,8 +31,12 @@ function round2(value) {
 
 export function liveReady() {
   const config = asrApiConfig()
+  const error = asrProvider() === 'local'
+    ? '当前选用 Podwave 本地转写模型。系统实时字幕暂不支持该模式，不会改用云端；仍可使用整集本地听写。'
+    : config.error
   return {
-    ready: config.hasKey,
+    ready: !error && config.hasKey,
+    error,
     hasKey: config.hasKey,
     base: config.base,
     asrChannel: config.asrChannel,
@@ -65,6 +69,7 @@ export function startLiveSession({ target = 'zh', displayMode = 'bilingual' } = 
     id: `live-${Date.now().toString(36)}-${counter}`,
     target,
     displayMode: mode,
+    asrConfig: asrApiConfig(),
     startedAt: Date.now(),
     lines: [],
     closed: false,
@@ -158,7 +163,7 @@ export async function feedLiveSegment(
   await fs.promises.writeFile(file, buffer)
   const before = session.lines.length
   try {
-    const result = await recognize(file)
+    const result = await recognize(file, session.asrConfig)
     const text = String(result?.text || '')
       .replace(/\s+/g, ' ')
       .trim()
@@ -253,7 +258,7 @@ function buildTranscript(session) {
   return {
     id: session.id,
     title: `实时字幕 ${new Date(session.startedAt).toLocaleString('zh-CN', { hour12: false })}`,
-    model: 'deepseek-asr',
+    model: session.asrConfig?.activeChannel?.id || '',
     target: session.target,
     source: { kind: 'system-audio' },
     createdAt: session.startedAt,

@@ -1,5 +1,5 @@
 // 转写任务管理：调用 MLX Qwen3-ASR CLI，把结果落到 ~/.podwave/transcripts/<id>.json。
-// 一次只跑一个任务，其余排队，避免在 16GB 内存的机器上同时加载多个模型。
+// 云端可并行处理多集，本地 ASR 串行以限制模型内存占用。
 // 长音频按 chunkMinutes 切块（ffmpeg），逐块转写后合并时间戳；块结果留在 .work/<id> 里，取消/崩溃后可续跑。
 // transcript 使用 v2 结构：lines[]（行级时间戳 + 每行译文）和 providers{}（每个目标语言的翻译来源）。
 import { spawn } from 'node:child_process'
@@ -17,7 +17,8 @@ import { artifactByDir } from './catalog.js'
 import { assignSpeakers, diarizeInfo, runDiarization } from './diarize.js'
 import { resegmentLines } from './segment.js'
 import { closeLiveSpeakers, createLiveSpeakers } from './live-speaker.js'
-import { canTranslate, loadConfig as loadTranslateConfig, needsTranslation, pendingTranslationLines, translateItems } from './translate.js'
+import { acquireTranslateSlot, canTranslate, loadConfig as loadTranslateConfig, needsTranslation, pendingTranslationLines, translateItems } from './translate.js'
+import { Semaphore, clampConcurrency } from './concurrency.js'
 import { flushJobs, getJob, getJobFresh, jobKey, removeJob, upsertJob } from './jobs.js'
 import {
   audioFingerprint,
@@ -41,11 +42,20 @@ const FFPROBE = process.env.PODWAVE_FFPROBE || ffprobePath() || 'ffprobe'
 
 // 估算进度用：转写速度约 3.2x 实时（含每次启动加载模型的固定开销）。
 const SPEED = 3.2
+const DEFAULT_ASR_CONCURRENCY = 6
+const PREPARE_CONCURRENCY = 3
 
-const queue = [] // { episode, force, resume }
-let active = null // { key, episodeId }
-let activeChild = null
+const asrCloudQueue = [] // { episode, force, resume, ... }
+const asrLocalQueue = []
+const runningAsrCloud = new Set()
+const runningAsrLocal = new Set()
+const activeJobs = new Map() // key -> { key, episodeId, lane, realtime, child, abortController }
 const cancelRequested = new Set()
+let activeRealtimeCount = 0
+
+const prepareSemaphore = new Semaphore(PREPARE_CONCURRENCY)
+const asrChunkSemaphore = new Semaphore(16)
+const diarizeSemaphore = new Semaphore(1)
 
 // 宿主热重载后，新模块实例拿不到旧实例的 activeChild，取消就杀不掉那个进程。
 // 所以把当前工作进程的 pid 也写进 job，取消时先按内存找，找不到再按 pid 兜底。
@@ -91,7 +101,7 @@ const MODEL_KIND_LABELS = { translate: '翻译', diarization: '说话人分离',
 
 function modelKindProblem(name, kind) {
   const label = MODEL_KIND_LABELS[kind] || '别的用途'
-  return `「${name}」是${label}模型，不能用来转写。请到「设置 → 播客 → 转写」把转写模型换成真正的语音识别模型（例如 moss-transcribe-diarize / qwen3-asr），或者直接把转写方式切回云端 API。`
+  return `「${name}」是${label}模型，不能用来转写。请到「设置 → Podwave → 转写」把转写模型换成真正的语音识别模型（例如 moss-transcribe-diarize / qwen3-asr），或者直接把转写方式切回云端 API。`
 }
 
 export function transcribeConfig() {
@@ -99,13 +109,14 @@ export function transcribeConfig() {
   const hotwords = Array.isArray(section.hotwords) ? section.hotwords.map((word) => String(word || '').trim()).filter(Boolean) : []
   const raw = Number(section.chunkMinutes)
   const chunkMinutes = Math.max(1, Math.min(60, Number.isFinite(raw) && raw > 0 ? raw : 15))
-  return { provider: asrProvider(), hotwords, chunkMinutes, diarize: section.diarize !== false }
+  const concurrency = clampConcurrency(section.concurrency, DEFAULT_ASR_CONCURRENCY, 1, 12)
+  return { provider: asrProvider(), hotwords, chunkMinutes, diarize: section.diarize !== false, concurrency }
 }
 
 // 云端接口只吃 16 位 PCM WAV；本地 sherpa 也吃 wav，MLX 吃 m4a。
-function wantWav() {
+function wantWav(provider) {
   const engine = currentAsrModel().engine
-  return asrProvider() === 'api' || engine === 'sherpa' || engine === 'moss'
+  return provider === 'api' || engine === 'sherpa' || engine === 'moss'
 }
 
 export function runtimeInfo() {
@@ -138,9 +149,11 @@ export function runtimeInfo() {
     asrChannel: api.asrChannel,
     asrChannels: api.channels,
     activeAsrChannel: api.activeChannel,
+    asrError: api.error,
     hotwords: config.hotwords,
     chunkMinutes: config.chunkMinutes,
     diarize: config.diarize,
+    concurrency: config.concurrency,
     diarization: diarizeInfo(),
   }
 }
@@ -203,16 +216,31 @@ export function normalizeTranscript(raw, fallbackId = '') {
   }
 }
 
-async function saveTranscript(transcript) {
+let tmpWriteSeq = 0
+const transcriptWriteChains = new Map()
+
+async function withTranscriptWrite(id, fn) {
+  const idStr = String(id || '')
+  const prev = transcriptWriteChains.get(idStr) || Promise.resolve()
+  const run = prev.catch(() => {}).then(fn)
+  transcriptWriteChains.set(idStr, run)
+  try {
+    return await run
+  } finally {
+    if (transcriptWriteChains.get(idStr) === run) transcriptWriteChains.delete(idStr)
+  }
+}
+
+async function writeTranscript(transcript) {
+  const idStr = String(transcript.id || '')
   await mkdir(TRANSCRIPTS_DIR, { recursive: true })
   const target = transcriptPath(transcript.id)
-  const tmp = `${target}.tmp`
+  const tmp = `${target}.${process.pid}.${++tmpWriteSeq}.tmp`
   let source = transcript.source && typeof transcript.source === 'object' ? { ...transcript.source } : null
   if (source?.path && !source.fingerprint) {
     const hash = await audioFingerprint(source.path)
     if (hash) source.fingerprint = hash
   }
-  const idStr = String(transcript.id || '')
   if (idStr.startsWith('xyz') && idStr.length > 3) {
     source = { ...(source || {}), xyzEid: source?.xyzEid || idStr.slice(3) }
   }
@@ -222,7 +250,32 @@ async function saveTranscript(transcript) {
   recordTranscriptIndex(payload, target)
 }
 
-export { saveTranscript }
+export function saveTranscript(transcript) {
+  return withTranscriptWrite(transcript.id, () => writeTranscript(transcript))
+}
+
+// 持锁读取最新文件再合并；同集不同语言的译文不会覆盖彼此。
+export function saveTranslationBatch(id, target, provider, batch, mapping, signal) {
+  return withTranscriptWrite(id, async () => {
+    if (signal?.aborted) return 0
+    const fresh = normalizeTranscript(JSON.parse(await readFile(transcriptPath(id), 'utf8')), id)
+    if (!fresh) throw new Error('字幕记录不存在')
+    const originals = new Map(batch.map((line) => [line.id, line.text]))
+    let saved = 0
+    for (const line of fresh.lines) {
+      const text = mapping.get(line.id)
+      if (!text || originals.get(line.id) !== line.text) continue
+      line.translations = { ...(line.translations || {}), [target]: text }
+      saved += 1
+    }
+    if (saved && !signal?.aborted) {
+      fresh.providers = { ...(fresh.providers || {}), [target]: provider }
+      await writeTranscript(fresh)
+      return saved
+    }
+    return 0
+  })
+}
 
 // 单集 id 由文件绝对路径哈希而来，文件被改名/移动/换盘后历史字幕会变成"孤儿"：
 // 文件还在 transcripts/ 里，但按新路径算出的 id 找不到它。这里按内容特征把孤儿认领回来。
@@ -533,13 +586,56 @@ export async function deleteTranscript(id) {
   return true
 }
 
+function isLocalAsrRun(item) {
+  if (item.provider !== 'api') return true
+  const ch = item.apiConfig?.activeChannel
+  return Boolean(ch && ch.kind === 'dsh-speech' && ch.location !== 'cloud')
+}
+
+function queuePosition(episodeId) {
+  const cloudIdx = asrCloudQueue.findIndex((item) => item.episode.id === episodeId)
+  if (cloudIdx >= 0) return cloudIdx
+  return asrLocalQueue.findIndex((item) => item.episode.id === episodeId)
+}
+
+export function syncTranscribeConcurrency() {
+  pump()
+}
+
 function pump() {
-  if (active || !queue.length) return
-  const item = queue.shift()
-  active = { key: jobId(item.episode.id), episodeId: item.episode.id }
-  if (item.translateOnly) runTranslateOnlyJob(item)
-  else if (item.provider === 'api') runApiJob(item)
-  else runJob(item)
+  const cloudLimit = transcribeConfig().concurrency
+  asrChunkSemaphore.setLimit(Math.max(8, Math.min(24, cloudLimit * 3)))
+  while (runningAsrCloud.size < cloudLimit && asrCloudQueue.length > 0) {
+    const item = asrCloudQueue.shift()
+    const key = jobId(item.episode.id)
+    const entry = {
+      key,
+      episodeId: item.episode.id,
+      lane: 'asr-cloud',
+      realtime: Boolean(item.realtime),
+      child: null,
+      abortController: new AbortController(),
+    }
+    runningAsrCloud.add(key)
+    activeJobs.set(key, entry)
+    runApiJob(item, entry, runningAsrCloud)
+  }
+  while (runningAsrLocal.size < 1 && asrLocalQueue.length > 0) {
+    const item = asrLocalQueue.shift()
+    const key = jobId(item.episode.id)
+    const entry = {
+      key,
+      episodeId: item.episode.id,
+      lane: 'asr-local',
+      realtime: Boolean(item.realtime),
+      child: null,
+      abortController: new AbortController(),
+    }
+    runningAsrLocal.add(key)
+    activeJobs.set(key, entry)
+    if (item.provider === 'api') runApiJob(item, entry, runningAsrLocal)
+    else runJob(item, entry, runningAsrLocal)
+  }
 }
 
 function waitChild(child) {
@@ -641,9 +737,9 @@ export function planCuts(duration, chunkSeconds, silences) {
   return cuts.filter((value, index, list) => index === 0 || value > list[index - 1] + 5)
 }
 
-async function splitAudioAt(file, dir, cuts, shouldCancel) {
+async function splitAudioAt(file, dir, cuts, shouldCancel, provider) {
   await mkdir(dir, { recursive: true })
-  const wav = wantWav()
+  const wav = wantWav(provider)
   const parts = []
   for (let index = 0; index < cuts.length - 1; index += 1) {
     if (shouldCancel && shouldCancel()) throw new Error('用户取消了转写')
@@ -661,9 +757,9 @@ async function splitAudioAt(file, dir, cuts, shouldCancel) {
   return parts
 }
 
-async function splitAudio(file, dir, chunkSeconds) {
+async function splitAudio(file, dir, chunkSeconds, provider) {
   await mkdir(dir, { recursive: true })
-  const wav = wantWav()
+  const wav = wantWav(provider)
   const ext = wav ? 'wav' : 'm4a'
   const pattern = path.join(dir, `chunk-%03d.${ext}`)
   const base = ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-f', 'segment', '-segment_time', String(chunkSeconds), '-reset_timestamps', '1']
@@ -689,7 +785,7 @@ async function splitAudio(file, dir, chunkSeconds) {
 }
 
 // 生成或复用切块计划；计划存 .work/<id>/meta.json，块结果在 .work/<id>/results/<index>.json。
-async function ensurePlan(episode, workDir, shouldCancel, provider = asrProvider(), chunkSecondsOverride) {
+async function ensurePlan(episode, workDir, shouldCancel, provider = asrProvider(), chunkSecondsOverride, asrChannelId = null) {
   const api = provider === 'api'
   const { chunkMinutes } = transcribeConfig()
   // 云端接口硬限制单次 120 秒：整段转写用 100 秒的大块，实时跟播用 12 秒的小块。
@@ -707,6 +803,7 @@ async function ensurePlan(episode, workDir, shouldCancel, provider = asrProvider
   const canReuse =
     meta &&
     meta.chunkSeconds === chunkSeconds &&
+    (!api || meta.asrChannelId === asrChannelId) &&
     Math.abs(Number(meta.duration) - duration) < 2 &&
     Array.isArray(meta.parts) &&
     meta.parts.length > 0 &&
@@ -725,10 +822,10 @@ async function ensurePlan(episode, workDir, shouldCancel, provider = asrProvider
     if (shouldCancel && shouldCancel()) throw new Error('用户取消了转写')
     const cuts = planCuts(duration, chunkSeconds, silences)
     parts = cuts.length > 2
-      ? await splitAudioAt(episode.file, path.join(workDir, 'parts'), cuts, shouldCancel)
-      : await splitAudio(episode.file, path.join(workDir, 'parts'), chunkSeconds)
+      ? await splitAudioAt(episode.file, path.join(workDir, 'parts'), cuts, shouldCancel, provider)
+      : await splitAudio(episode.file, path.join(workDir, 'parts'), chunkSeconds, provider)
   }
-  const plan = { duration: round2(duration), chunkSeconds, chunked: !single, parts }
+  const plan = { duration: round2(duration), chunkSeconds, chunked: !single, parts, ...(api ? { asrChannelId } : {}) }
   await writeFile(metaPath, JSON.stringify(plan, null, 2), 'utf8')
   return plan
 }
@@ -932,7 +1029,12 @@ function preferredTranslateTarget() {
   return target === 'en' ? 'en' : 'zh'
 }
 
-async function translateLiveLines(lines, cache, target = preferredTranslateTarget(), { shouldContinue } = {}) {
+async function translateLiveLines(
+  lines,
+  cache,
+  target = preferredTranslateTarget(),
+  { shouldContinue, signal = null, priority = false } = {},
+) {
   const config = loadTranslateConfig()
   if (config.autoAfterTranscribe === false || !canTranslate(config.provider)) return 0
   const batch = []
@@ -945,7 +1047,12 @@ async function translateLiveLines(lines, cache, target = preferredTranslateTarge
     batch.push({ id: text, text })
   }
   if (!batch.length) return 0
-  const result = await translateItems(batch, target, { provider: config.provider, shouldContinue })
+  const result = await translateItems(batch, target, {
+    provider: config.provider,
+    shouldContinue,
+    signal,
+    priority,
+  })
   for (const [key, value] of result) cache.set(key, value)
   return result.size
 }
@@ -987,6 +1094,8 @@ async function autoTranslateTranscript(
     progressStart = 97,
     progressSpan = 2.5,
     throwOnError = false,
+    signal = null,
+    heldSlot = null,
   } = {},
 ) {
   if (skipTranslate) return { skipped: true }
@@ -1002,40 +1111,49 @@ async function autoTranslateTranscript(
 
   const useProvider = config.provider || 'dsh'
   let done = 0
-  upsertJob({
-    key,
-    stage: 'translating',
-    progress: { done: 0, total: pending.length, percent: progressStart, unit: 'lines' },
-  })
+  let slot = heldSlot
+  let acquiredLocally = false
   try {
+    if (!slot) {
+      slot = await acquireTranslateSlot(useProvider, { signal })
+      acquiredLocally = true
+    }
+    if (cancelRequested.has(key) || signal?.aborted || getJob(key)?.status === 'cancelled') {
+      throw new Error('用户取消了翻译')
+    }
+    upsertJob({
+      key,
+      stage: 'translating',
+      progress: { done: 0, total: pending.length, percent: progressStart, unit: 'lines' },
+    })
     const items = pending.map((line) => ({ id: line.id, text: line.text }))
     await translateItems(items, target, {
       provider: useProvider,
-      shouldContinue: () => !cancelRequested.has(key) && getJob(key)?.status !== 'cancelled',
-      onBatch: async (batchMap) => {
-        if (!batchMap.size) return
-        for (const line of transcript.lines) {
-          const text = batchMap.get(line.id)
-          if (text) {
-            line.translations = { ...(line.translations || {}), [target]: text }
-            done += 1
-          }
-        }
-        transcript.providers = { ...(transcript.providers || {}), [target]: useProvider }
-        await saveTranscript(transcript)
+      signal,
+      sessionSlot: slot.slotIndex,
+      shouldContinue: () => !cancelRequested.has(key) && !signal?.aborted && getJob(key)?.status !== 'cancelled',
+      onBatch: async (batchMap, batch) => {
+        done += await saveTranslationBatch(episodeId, target, useProvider, batch, batchMap, signal)
         const pct = Math.min(99.5, progressStart + (done / Math.max(1, pending.length)) * progressSpan)
-        upsertJob({
-          key,
-          stage: 'translating',
-          progress: { done, total: pending.length, percent: Math.round(pct * 10) / 10, unit: 'lines' },
-        })
+        if (!cancelRequested.has(key) && !signal?.aborted && getJob(key)?.status !== 'cancelled') {
+          upsertJob({
+            key,
+            stage: 'translating',
+            progress: { done, total: pending.length, percent: Math.round(pct * 10) / 10, unit: 'lines' },
+          })
+        }
       },
     })
     return { translated: done, target, provider: useProvider }
   } catch (error) {
     if (throwOnError) throw error
+    if (cancelRequested.has(key) || signal?.aborted) {
+      return { translated: done, target, cancelled: true }
+    }
     console.warn(`[dsh-podwave] 自动翻译未完成 (${episodeId}, ${target}): ${error?.message || error}`)
     return { translated: done, target, error: error?.message || String(error) }
+  } finally {
+    if (acquiredLocally && slot) slot.release()
   }
 }
 
@@ -1067,15 +1185,22 @@ function buildPreview(episode, plan, merged) {
   }
 }
 
-async function runJob(item) {
+async function runJob(item, entry, slotSet) {
   const { episode, force } = item
-  const key = jobId(episode.id)
+  const key = entry.key
   const work = path.join(WORK_DIR, episode.id)
   const target = transcriptPath(episode.id)
   const backup = `${target}.previous`
   let plan = null
   let backedUp = false
   let partialWritten = false
+  let asrSlotReleased = false
+  const releaseAsrSlot = () => {
+    if (asrSlotReleased) return
+    asrSlotReleased = true
+    slotSet.delete(key)
+    pump()
+  }
   try {
     upsertJob({
       key,
@@ -1092,12 +1217,16 @@ async function runJob(item) {
     })
     if (force) await rm(work, { recursive: true, force: true })
     await mkdir(work, { recursive: true })
-    plan = await ensurePlan(
-      episode,
-      work,
-      () => cancelRequested.has(key),
-      undefined,
-      currentAsrModel().engine === 'moss' ? MOSS_CHUNK_SECONDS : undefined,
+    plan = await prepareSemaphore.run(
+      () =>
+        ensurePlan(
+          episode,
+          work,
+          () => cancelRequested.has(key) || entry.abortController.signal.aborted,
+          undefined,
+          currentAsrModel().engine === 'moss' ? MOSS_CHUNK_SECONDS : undefined,
+        ),
+      { signal: entry.abortController.signal, abortMessage: '用户取消了转写' },
     )
     const resultsDir = path.join(work, 'results')
     const cliDir = path.join(work, 'cli')
@@ -1147,6 +1276,9 @@ async function runJob(item) {
     let stderrTail = ''
     let lastIngestAt = Date.now()
     if (missing.length) {
+      if (cancelRequested.has(key) || entry.abortController.signal.aborted) {
+        throw new Error('用户取消了转写')
+      }
       const model = currentAsrModel()
       const scripted = model.engine === 'sherpa' || model.engine === 'moss'
       const command = scripted ? venvPython() : CLI
@@ -1158,7 +1290,7 @@ async function runJob(item) {
         env: { ...process.env, PATH: pathEnv, HF_HUB_OFFLINE: '1', TOKENIZERS_PARALLELISM: 'false' },
         stdio: ['ignore', 'ignore', 'pipe'],
       })
-      activeChild = child
+      entry.child = child
       upsertJob({ key, pid: child.pid || null })
       child.stderr.on('data', (chunk) => {
         stderrTail = (stderrTail + chunk.toString()).slice(-4000)
@@ -1184,7 +1316,7 @@ async function runJob(item) {
         const disk = getJobFresh(key)
         if (disk && (disk.status === 'cancelled' || disk.stage === 'cancelling')) cancelRequested.add(key)
       }
-      const cancelled = cancelRequested.has(key)
+      const cancelled = cancelRequested.has(key) || entry.abortController.signal.aborted
       if (cancelled) {
         // 已取消就别再写 progress 把磁盘上的 cancelling 覆盖回转写中。
         if (child) killTree(child.pid)
@@ -1207,7 +1339,7 @@ async function runJob(item) {
     let code = 0
     if (child) code = await waitChild(child)
     clearInterval(ticker)
-    activeChild = null
+    entry.child = null
     await ingest()
     const counts = countResults(resultsDir, plan)
 
@@ -1217,7 +1349,7 @@ async function runJob(item) {
       const disk = getJobFresh(key)
       if (disk && (disk.status === 'cancelled' || disk.stage === 'cancelling')) cancelRequested.add(key)
     }
-    if (cancelRequested.has(key)) {
+    if (cancelRequested.has(key) || entry.abortController.signal.aborted) {
       cancelRequested.delete(key)
       if (backedUp) await copyFile(backup, target).catch(() => {})
       else if (partialWritten) await rm(target, { force: true }).catch(() => {})
@@ -1246,15 +1378,27 @@ async function runJob(item) {
     // MOSS 的说话人就在行里，声纹模型那一步直接跳过，把标签汇总到 transcript.speakers 即可。
     const inlineSpeakers = [...new Set(merged.lines.map((line) => line.speaker).filter(Boolean))]
     if (inlineSpeakers.length) speakers = inlineSpeakers
-    if (transcribeConfig().diarize && diarizeInfo().modelsReady && !merged.lines.some((line) => line.speaker)) {
+    if (
+      transcribeConfig().diarize &&
+      diarizeInfo().modelsReady &&
+      !merged.lines.some((line) => line.speaker) &&
+      !cancelRequested.has(key) &&
+      !entry.abortController.signal.aborted
+    ) {
       const prevPercent = getJob(key)?.progress?.percent || 0
       upsertJob({ key, stage: 'diarizing', progress: { done: 0, total: 0, percent: Math.max(prevPercent, 96), unit: 'seconds' } })
       try {
-        const result = await runDiarization(episode.file)
+        const result = await diarizeSemaphore.run(() => runDiarization(episode.file), {
+          signal: entry.abortController.signal,
+          abortMessage: '用户取消了转写',
+        })
         speakers = assignSpeakers(merged.lines, result.segments || [])
       } catch {
         speakers = []
       }
+    }
+    if (cancelRequested.has(key) || entry.abortController.signal.aborted) {
+      throw new Error('用户取消了转写')
     }
 
     let source = null
@@ -1282,13 +1426,23 @@ async function runJob(item) {
       speakers,
     }
     await saveTranscript(transcript)
+    await rm(backup, { force: true }).catch(() => {})
+    backedUp = false
+    partialWritten = false
+    await rm(work, { recursive: true, force: true }).catch(() => {})
+    // ASR 已落盘：立刻释放本地 ASR 槽位，翻译进入独立并发池。
+    releaseAsrSlot()
     await autoTranslateTranscript(episode.id, transcript, key, {
       skipTranslate: item.translate === false,
       forceTranslate: item.translate === true,
       targetOverride: item.translateTarget || '',
       forceLines: Boolean(item.translate === true && item.forceLines),
+      signal: entry.abortController.signal,
     })
-    await rm(backup, { force: true }).catch(() => {})
+    const diskAfterTr = getJobFresh(key)
+    if (cancelRequested.has(key) || entry.abortController.signal.aborted || diskAfterTr?.status === 'cancelled' || diskAfterTr?.stage === 'cancelling') {
+      throw new Error('用户取消了转写')
+    }
     upsertJob({
       key,
       status: 'done',
@@ -1301,7 +1455,6 @@ async function runJob(item) {
       progress: { ...progressOf(plan, plan.duration, 0), percent: 100, done: plan.duration, total: plan.duration },
       chunks: { total: plan.parts.length, done: plan.parts.length, current: null },
     })
-    await rm(work, { recursive: true, force: true })
   } catch (error) {
     if (backedUp) await copyFile(backup, target).catch(() => {})
     else if (partialWritten) await rm(target, { force: true }).catch(() => {})
@@ -1309,7 +1462,7 @@ async function runJob(item) {
     // 所以收尾必须以磁盘上的真实状态为准，否则「已取消」会被覆写成「进程退出码 -15」。
     const disk = getJobFresh(key)
     const cancelledOnDisk = disk?.status === 'cancelled' || disk?.stage === 'cancelling'
-    if (cancelRequested.has(key) || cancelledOnDisk) {
+    if (cancelRequested.has(key) || entry.abortController.signal.aborted || cancelledOnDisk) {
       cancelRequested.delete(key)
       upsertJob({ key, status: 'cancelled', stage: 'cancelled', finishedAt: Date.now(), error: '用户取消了转写', pid: null })
     } else {
@@ -1323,9 +1476,10 @@ async function runJob(item) {
     }
   } finally {
     cancelRequested.delete(key)
-    active = null
-    activeChild = null
+    activeJobs.delete(key)
+    entry.child = null
     upsertJob({ key, pid: null, orphan: false })
+    releaseAsrSlot()
     flushJobs()
     pump()
   }
@@ -1506,14 +1660,14 @@ function buildSegments(raw, words) {
 // 并发 4：接口允许 50 并发，但一次任务打太多容易被同一账号的其它请求挤，4 条既快又不冒进。
 const API_CONCURRENCY = 4
 
-function apiTranscript(episode, plan, merged, speakers, source) {
+function apiTranscript(episode, plan, merged, speakers, source, channel) {
   return {
     schemaVersion: 2,
     id: episode.id,
     title: episode.title,
     createdAt: Date.now(),
     updatedAt: Date.now(),
-    model: 'deepseek-asr',
+    model: channel.id,
     language: merged.language,
     duration: plan.duration || episode.duration || merged.lines[merged.lines.length - 1]?.end || 0,
     text: merged.lines.map((line) => line.text).join(' ') || merged.texts.join(' '),
@@ -1524,10 +1678,10 @@ function apiTranscript(episode, plan, merged, speakers, source) {
   }
 }
 
-async function runApiJob(item) {
+async function runApiJob(item, entry, slotSet) {
   const { episode, force } = item
   const realtime = Boolean(item.realtime)
-  const key = jobId(episode.id)
+  const key = entry.key
   // 实时跟播和整段转写的块号不通用，缓存目录必须分开，否则续跑会读到别的切法。
   const work = path.join(WORK_DIR, realtime ? `${episode.id}-rt` : episode.id)
   const target = transcriptPath(episode.id)
@@ -1535,6 +1689,14 @@ async function runApiJob(item) {
   let plan = null
   let backedUp = false
   let partialWritten = false
+  let asrSlotReleased = false
+  const releaseAsrSlot = () => {
+    if (asrSlotReleased) return
+    asrSlotReleased = true
+    slotSet.delete(key)
+    pump()
+  }
+  if (realtime) activeRealtimeCount += 1
   try {
     upsertJob({
       key,
@@ -1551,7 +1713,18 @@ async function runApiJob(item) {
     })
     if (force) await rm(work, { recursive: true, force: true })
     await mkdir(work, { recursive: true })
-    plan = await ensurePlan(episode, work, () => cancelRequested.has(key), 'api', realtime ? REALTIME_CHUNK_SECONDS : undefined)
+    plan = await prepareSemaphore.run(
+      () =>
+        ensurePlan(
+          episode,
+          work,
+          () => cancelRequested.has(key) || entry.abortController.signal.aborted,
+          'api',
+          realtime ? REALTIME_CHUNK_SECONDS : undefined,
+          item.apiConfig.activeChannel.id,
+        ),
+      { priority: realtime, signal: entry.abortController.signal, abortMessage: '用户取消了转写' },
+    )
     const resultsDir = path.join(work, 'results')
     await mkdir(resultsDir, { recursive: true })
 
@@ -1588,9 +1761,9 @@ async function runApiJob(item) {
         .then(async () => {
           do {
             previewQueued = false
-            if (cancelRequested.has(key)) break
+            if (cancelRequested.has(key) || entry.abortController.signal.aborted) break
             await doPublishLivePreview().catch(() => {})
-          } while (previewQueued && !cancelRequested.has(key))
+          } while (previewQueued && !cancelRequested.has(key) && !entry.abortController.signal.aborted)
         })
         .finally(() => {
           previewRunning = false
@@ -1607,16 +1780,18 @@ async function runApiJob(item) {
       if (live) await live.labelLines(preview.lines, plan.parts).catch(() => {})
       applyLiveTranslations(preview.lines, liveTranslations, liveTarget)
       const built = buildPreview(episode, plan, preview)
-      built.model = asrApiConfig().activeChannel?.id || 'deepseek-asr'
+      built.model = item.apiConfig.activeChannel.id
       if (liveTranslations.size) built.providers = { [liveTarget]: liveProvider }
       if (live) built.speakers = live.speakers()
       await saveTranscript(built).catch(() => {})
       partialWritten = true
-      if (cancelRequested.has(key)) return
+      if (cancelRequested.has(key) || entry.abortController.signal.aborted) return
       const newlyTranslated = await translateLiveLines(preview.lines, liveTranslations, liveTarget, {
-        shouldContinue: () => !cancelRequested.has(key),
+        shouldContinue: () => !cancelRequested.has(key) && !entry.abortController.signal.aborted,
+        signal: entry.abortController.signal,
+        priority: true,
       }).catch(() => 0)
-      if (newlyTranslated > 0 && !cancelRequested.has(key)) {
+      if (newlyTranslated > 0 && !cancelRequested.has(key) && !entry.abortController.signal.aborted) {
         applyLiveTranslations(built.lines, liveTranslations, liveTarget)
         built.providers = { [liveTarget]: liveProvider }
         await saveTranscript(built).catch(() => {})
@@ -1652,18 +1827,29 @@ async function runApiJob(item) {
       return pending[bestIndex]
     }
 
+    let workerFailed = false
     const worker = async () => {
       for (;;) {
-        if (cancelRequested.has(key)) return
+        if (workerFailed || cancelRequested.has(key) || entry.abortController.signal.aborted) return
         const part = takePart()
         if (!part) return
         // 取消意图可能来自另一个模块实例（只写磁盘），所以这里轮询而不是只认内存标记。
         const controller = new AbortController()
+        const onEntryAbort = () => controller.abort()
+        if (entry.abortController.signal.aborted) controller.abort()
+        else entry.abortController.signal.addEventListener('abort', onEntryAbort, { once: true })
         const watcher = setInterval(() => {
+          if (!cancelRequested.has(key)) {
+            const disk = getJobFresh(key)
+            if (disk && (disk.status === 'cancelled' || disk.stage === 'cancelling')) cancelRequested.add(key)
+          }
           if (cancelRequested.has(key)) controller.abort()
         }, 400)
         try {
-          const { text } = await transcribeChunk(part.file, asrApiConfig(), { signal: controller.signal })
+          const { text } = await asrChunkSemaphore.run(
+            () => transcribeChunk(part.file, item.apiConfig, { signal: controller.signal }),
+            { priority: realtime, signal: controller.signal, abortMessage: '用户取消了转写' },
+          )
           // 存的是「块内相对时间」：mergedFromResults 会把 part.start 加回去。
           const lines = buildApiLines(text, 0, part.duration)
           await writeFile(
@@ -1673,15 +1859,18 @@ async function runApiJob(item) {
           )
         } finally {
           clearInterval(watcher)
+          entry.abortController.signal.removeEventListener('abort', onEntryAbort)
         }
         doneCount += 1
         doneSeconds += part.duration
-        upsertJob({
-          key,
-          stage: 'transcribing',
-          chunks: { total: plan.parts.length, done: doneCount, current: part.index + 1 },
-          progress: progressOf(plan, doneSeconds, 0),
-        })
+        if (!cancelRequested.has(key) && !entry.abortController.signal.aborted) {
+          upsertJob({
+            key,
+            stage: 'transcribing',
+            chunks: { total: plan.parts.length, done: doneCount, current: part.index + 1 },
+            progress: progressOf(plan, doneSeconds, 0),
+          })
+        }
         // 实时：触发后台预览（不阻塞 ASR 工人）；批量：每完成五分之一写一次预览。
         const step = Math.max(1, Math.round(plan.parts.length / 5))
         if (realtime) {
@@ -1691,7 +1880,7 @@ async function runApiJob(item) {
           const preview = mergedFromResults(plan, resultsDir)
           if (preview.lines.length) {
             const built = buildPreview(episode, plan, preview)
-            built.model = asrApiConfig().activeChannel?.id || 'deepseek-asr'
+            built.model = item.apiConfig.activeChannel.id
             await saveTranscript(built).catch(() => {})
             partialWritten = true
           }
@@ -1699,9 +1888,16 @@ async function runApiJob(item) {
       }
     }
 
-    await Promise.all(Array.from({ length: Math.min(API_CONCURRENCY, pending.length) }, () => worker()))
+    const outcomes = await Promise.allSettled(Array.from({
+      length: Math.min(entry.lane === 'asr-local' ? 1 : API_CONCURRENCY, pending.length),
+    }, () => worker().catch((error) => {
+      workerFailed = true
+      throw error
+    })))
     if (realtime) await publishChain.catch(() => {})
-    if (cancelRequested.has(key)) throw new Error('用户取消了转写')
+    const failure = outcomes.find((outcome) => outcome.status === 'rejected')
+    if (failure) throw failure.reason
+    if (cancelRequested.has(key) || entry.abortController.signal.aborted) throw new Error('用户取消了转写')
     const counts = countResults(resultsDir, plan)
     if (counts.count < plan.parts.length) throw new Error('部分音频块没有识别结果')
 
@@ -1715,15 +1911,26 @@ async function runApiJob(item) {
       applyLiveTranslations(merged.lines, liveTranslations, liveTarget)
       if (live) speakers = live.speakers()
     }
-    if (transcribeConfig().diarize && diarizeInfo().modelsReady) {
+    if (
+      transcribeConfig().diarize &&
+      diarizeInfo().modelsReady &&
+      !cancelRequested.has(key) &&
+      !entry.abortController.signal.aborted
+    ) {
       const prevPercent = getJob(key)?.progress?.percent || 0
       upsertJob({ key, stage: 'diarizing', progress: { done: 0, total: 0, percent: Math.max(prevPercent, 96), unit: 'seconds' } })
       try {
-        const result = await runDiarization(episode.file)
+        const result = await diarizeSemaphore.run(() => runDiarization(episode.file), {
+          signal: entry.abortController.signal,
+          abortMessage: '用户取消了转写',
+        })
         speakers = assignSpeakers(merged.lines, result.segments || [])
       } catch {
         speakers = []
       }
+    }
+    if (cancelRequested.has(key) || entry.abortController.signal.aborted) {
+      throw new Error('用户取消了转写')
     }
 
     let source = null
@@ -1735,16 +1942,26 @@ async function runApiJob(item) {
       source = { path: episode.file, ...(fingerprint ? { fingerprint } : {}) }
     }
 
-    const final = apiTranscript(episode, plan, merged, speakers, source)
+    const final = apiTranscript(episode, plan, merged, speakers, source, item.apiConfig.activeChannel)
     if (realtime && liveTranslations.size) final.providers = { [liveTarget]: liveProvider }
     await saveTranscript(final)
+    await rm(backup, { force: true }).catch(() => {})
+    backedUp = false
+    partialWritten = false
+    await rm(work, { recursive: true, force: true }).catch(() => {})
+    // ASR 已落盘：立刻释放 ASR 槽位给下一集，翻译进入独立并发池。
+    releaseAsrSlot()
     await autoTranslateTranscript(episode.id, final, key, {
       skipTranslate: item.translate === false,
       forceTranslate: item.translate === true,
       targetOverride: item.translateTarget || '',
       forceLines: Boolean(item.translate === true && item.forceLines),
+      signal: entry.abortController.signal,
     })
-    await rm(backup, { force: true }).catch(() => {})
+    const diskAfterTr = getJobFresh(key)
+    if (cancelRequested.has(key) || entry.abortController.signal.aborted || diskAfterTr?.status === 'cancelled' || diskAfterTr?.stage === 'cancelling') {
+      throw new Error('用户取消了转写')
+    }
     upsertJob({
       key,
       status: 'done',
@@ -1757,13 +1974,12 @@ async function runApiJob(item) {
       progress: { ...progressOf(plan, plan.duration, 0), percent: 100, done: plan.duration, total: plan.duration },
       chunks: { total: plan.parts.length, done: plan.parts.length, current: null },
     })
-    await rm(work, { recursive: true, force: true })
   } catch (error) {
     if (backedUp) await copyFile(backup, target).catch(() => {})
     else if (partialWritten && !realtime) await rm(target, { force: true }).catch(() => {})
     const disk = getJobFresh(key)
     const cancelledOnDisk = disk?.status === 'cancelled' || disk?.stage === 'cancelling'
-    if (cancelRequested.has(key) || cancelledOnDisk) {
+    if (cancelRequested.has(key) || entry.abortController.signal.aborted || cancelledOnDisk) {
       cancelRequested.delete(key)
       upsertJob({ key, status: 'cancelled', stage: 'cancelled', finishedAt: Date.now(), error: '用户取消了转写', pid: null })
     } else {
@@ -1777,20 +1993,30 @@ async function runApiJob(item) {
     }
   } finally {
     cancelRequested.delete(key)
-    active = null
-    activeChild = null
-    // 声纹服务是常驻进程，任务结束就关掉，否则会一直挂在后台。
-    if (realtime) closeLiveSpeakers()
+    activeJobs.delete(key)
+    // 声纹服务是常驻进程，只有最后一个实时任务结束才关掉，避免多集并发时提前误杀。
+    if (realtime) {
+      activeRealtimeCount = Math.max(0, activeRealtimeCount - 1)
+      if (activeRealtimeCount === 0) closeLiveSpeakers()
+    }
     upsertJob({ key, pid: null, orphan: false })
+    releaseAsrSlot()
     flushJobs()
     pump()
   }
 }
 
-async function runTranslateOnlyJob(item) {
+async function runTranslateOnlyJob(item, entry) {
   const { episode, translateTarget, forceLines } = item
-  const key = jobId(episode.id)
+  const key = entry.key
+  let slot = null
   try {
+    const useProvider = loadTranslateConfig().provider || 'dsh'
+    slot = await acquireTranslateSlot(useProvider, { signal: entry.abortController.signal })
+    const diskBefore = getJobFresh(key)
+    if (cancelRequested.has(key) || entry.abortController.signal.aborted || diskBefore?.status === 'cancelled' || diskBefore?.stage === 'cancelling') {
+      throw new Error('用户取消了翻译')
+    }
     upsertJob({
       key,
       type: 'transcribe',
@@ -1813,9 +2039,11 @@ async function runTranslateOnlyJob(item) {
       progressStart: 0,
       progressSpan: 99,
       throwOnError: true,
+      signal: entry.abortController.signal,
+      heldSlot: slot,
     })
     const disk = getJobFresh(key)
-    if (cancelRequested.has(key) || disk?.status === 'cancelled' || disk?.stage === 'cancelling') {
+    if (cancelRequested.has(key) || entry.abortController.signal.aborted || disk?.status === 'cancelled' || disk?.stage === 'cancelling') {
       throw new Error('用户取消了翻译')
     }
     upsertJob({
@@ -1831,7 +2059,7 @@ async function runTranslateOnlyJob(item) {
   } catch (error) {
     const disk = getJobFresh(key)
     const cancelledOnDisk = disk?.status === 'cancelled' || disk?.stage === 'cancelling'
-    if (cancelRequested.has(key) || cancelledOnDisk) {
+    if (cancelRequested.has(key) || entry.abortController.signal.aborted || cancelledOnDisk) {
       cancelRequested.delete(key)
       upsertJob({ key, status: 'cancelled', stage: 'cancelled', finishedAt: Date.now(), error: '用户取消了翻译', pid: null })
     } else {
@@ -1844,12 +2072,11 @@ async function runTranslateOnlyJob(item) {
       })
     }
   } finally {
+    slot?.release()
     cancelRequested.delete(key)
-    active = null
-    activeChild = null
+    activeJobs.delete(key)
     upsertJob({ key, pid: null, orphan: false })
     flushJobs()
-    pump()
   }
 }
 
@@ -1858,12 +2085,17 @@ async function runTranslateOnlyJob(item) {
 export async function startTranscription(episode, { force = false, resume = false, realtime = false, translate, translateTarget = '' } = {}) {
   const translateOpt = typeof translate === 'boolean' ? translate : undefined
   const key = jobId(episode.id)
-  const currentJob = getJob(key)
-  if (currentJob && (currentJob.status === 'queued' || currentJob.status === 'running')) {
-    return { status: currentJob.status }
+  const existingJob = () => {
+    const job = getJob(key)
+    return job && (activeJobs.has(key) || job.status === 'queued' || job.status === 'running')
+      ? { status: job.status } : null
   }
+  const current = existingJob()
+  if (current) return current
 
   const existing = await readTranscript(episode.id)
+  const afterRead = existingJob()
+  if (afterRead) return afterRead
   // 实时跟播可能只跑了一半（partial），批量/手动整集转写也不能因为「已经有字幕」就跳过。
   const halfDone = Boolean(existing && existing.partial)
   if (existing && !force && !resume && !halfDone) {
@@ -1888,8 +2120,19 @@ export async function startTranscription(episode, { force = false, resume = fals
       progress: { done: 0, total: pending.length, percent: 0, unit: 'lines' },
       chunks: { total: 0, done: 0, current: null },
     })
-    queue.push({ episode, translateOnly: true, translate: true, translateTarget: resolvedTarget, forceLines: false })
-    pump()
+    const entry = {
+      key,
+      episodeId: episode.id,
+      lane: 'translate-only',
+      realtime: false,
+      child: null,
+      abortController: new AbortController(),
+    }
+    activeJobs.set(key, entry)
+    runTranslateOnlyJob(
+      { episode, translateOnly: true, translate: true, translateTarget: resolvedTarget, forceLines: false },
+      entry,
+    )
     return { status: 'queued', mode: 'translate' }
   }
 
@@ -1898,11 +2141,13 @@ export async function startTranscription(episode, { force = false, resume = fals
   if (info.provider === 'api' && !info.api.hasKey) {
     await ensureDshAsrReady()
     info = runtimeInfo()
+    const afterRefresh = existingJob()
+    if (afterRefresh) return afterRefresh
   }
   if (info.provider === 'api') {
     if (!info.api.hasKey) {
       throw Object.assign(
-        new Error('当前没有可用的语音识别通道。请先在 DSH 登录账号或配置模型，或在高级设置里填写 DeepSeek API key / 切换本地模型'),
+        new Error(info.asrError),
         { status: 400 },
       )
     }
@@ -1938,16 +2183,24 @@ export async function startTranscription(episode, { force = false, resume = fals
     progress: { done: 0, total: 0, percent: 0, unit: 'seconds' },
     chunks: { total: 0, done: 0, current: null },
   })
-  queue.push({
+  const jobItem = {
     episode,
     provider: info.provider,
+    apiConfig: info.provider === 'api' ? asrApiConfig() : null,
     realtime: useRealtime,
     force: Boolean(force) || !resumeWork,
     forceLines: Boolean(force),
     resume: resumeWork,
     translate: translateOpt,
     translateTarget: resolvedTarget,
-  })
+  }
+  if (isLocalAsrRun(jobItem)) {
+    asrLocalQueue.push(jobItem)
+  } else if (useRealtime) {
+    asrCloudQueue.unshift(jobItem)
+  } else {
+    asrCloudQueue.push(jobItem)
+  }
   pump()
   return { status: 'queued', mode: translateOpt === true ? 'transcribe+translate' : 'transcribe' }
 }
@@ -1957,7 +2210,7 @@ export async function enqueueBatch(episodes, { force = false, translate, target 
   for (const episode of episodes) {
     try {
       const state = await startTranscription(episode, { force, translate, translateTarget: target })
-      if (state.status === 'queued') {
+      if (state.mode) {
         result.queued += 1
         if (state.mode === 'translate') result.translateQueued += 1
         else result.transcribeQueued += 1
@@ -1979,18 +2232,27 @@ export function cancelTranscription(id) {
   if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled') {
     return { status: job.status }
   }
-  const index = queue.findIndex((item) => item.episode.id === id)
-  if (index >= 0) {
-    queue.splice(index, 1)
-    cancelRequested.delete(key)
-    upsertJob({ key, status: 'cancelled', stage: 'cancelled', finishedAt: Date.now(), error: '用户取消了排队中的转写' })
+  for (const q of [asrCloudQueue, asrLocalQueue]) {
+    const index = q.findIndex((item) => item.episode.id === id)
+    if (index >= 0) {
+      q.splice(index, 1)
+      cancelRequested.delete(key)
+      upsertJob({ key, status: 'cancelled', stage: 'cancelled', finishedAt: Date.now(), error: '用户取消了排队中的转写' })
+      flushJobs()
+      return { status: 'cancelled' }
+    }
+  }
+  const entry = activeJobs.get(key)
+  if (entry) {
+    cancelRequested.add(key)
+    entry.abortController.abort()
+    if (entry.child) stopChildByPid(entry.child.pid)
+    upsertJob({ key, stage: 'cancelling' })
     flushJobs()
-    return { status: 'cancelled' }
+    return { status: 'cancelling' }
   }
   cancelRequested.add(key)
-  const inMemory = active && active.key === key && activeChild
-  const pid = inMemory ? activeChild.pid : job.pid
-  if (stopChildByPid(pid)) {
+  if (stopChildByPid(job.pid)) {
     // 保留 cancelRequested：runJob 的 catch 看到它才会把任务标成「已取消」，
     // 否则进程被信号杀掉会被当成普通失败写成 error。
     upsertJob({ key, stage: 'cancelling' })
@@ -2010,7 +2272,7 @@ export async function getTranscriptionState(id) {
   const base = job ? job.startedAt || job.queuedAt || job.updatedAt || Date.now() : 0
   const elapsedMs = job ? (job.finishedAt || Date.now()) - base : 0
   if (job && (job.status === 'queued' || job.status === 'running')) {
-    const position = queue.findIndex((item) => item.episode.id === id)
+    const position = queuePosition(id)
     return {
       status: job.status,
       stage: job.stage,
@@ -2269,14 +2531,15 @@ export async function diarizeTranscript(episode) {
 }
 
 export function stopAll() {
-  if (activeChild) killTree(activeChild.pid)
-  // 插件被禁用或热重载时走到这里：把正在跑的任务在磁盘上收尾成「已停止」，
-  // 不然新实例读到的是一条永远 running 的僵尸任务，界面上点取消也没有对象。
-  if (active?.key && active?.episodeId) {
-    const disk = getJobFresh(active.key)
+  for (const entry of activeJobs.values()) {
+    entry.abortController.abort()
+    if (entry.child) killTree(entry.child.pid)
+    // 插件被禁用或热重载时走到这里：把正在跑的任务在磁盘上收尾成「已停止」，
+    // 不然新实例读到的是一条永远 running 的僵尸任务，界面上点取消也没有对象。
+    const disk = getJobFresh(entry.key) || getJob(entry.key)
     if (disk && (disk.status === 'queued' || disk.status === 'running')) {
       upsertJob({
-        key: active.key,
+        key: entry.key,
         status: 'cancelled',
         stage: 'cancelled',
         finishedAt: Date.now(),
@@ -2286,7 +2549,23 @@ export function stopAll() {
       })
     }
   }
+  for (const queuedItem of [...asrCloudQueue, ...asrLocalQueue]) {
+    const key = jobId(queuedItem.episode.id)
+    const disk = getJobFresh(key) || getJob(key)
+    if (disk && (disk.status === 'queued' || disk.status === 'running')) {
+      upsertJob({
+        key,
+        status: 'cancelled',
+        stage: 'cancelled',
+        finishedAt: Date.now(),
+        error: '转写已停止（插件重新加载），可以重试继续',
+        pid: null,
+        orphan: false,
+      })
+    }
+  }
   cancelRequested.clear()
-  queue.length = 0
+  asrCloudQueue.length = 0
+  asrLocalQueue.length = 0
   flushJobs()
 }

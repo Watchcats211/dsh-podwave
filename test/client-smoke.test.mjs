@@ -56,6 +56,17 @@ test('App.jsx removes legacy TranslateSettingsDialog, guards realtime auto-trans
   assert.match(src, /colorFilter/, 'App.jsx 应维护 colorFilter 状态')
   assert.match(src, /changeFolderColor/, 'App.jsx 应实现 changeFolderColor')
   assert.match(src, /assignFolderWorkspace/, 'App.jsx 应实现 assignFolderWorkspace')
+  assert.match(src, /topbar is-detail/, 'App.jsx 详情页应合并成单行紧凑顶栏')
+  assert.match(src, /topbar-title/, 'App.jsx 列表页应使用紧凑标题行 topbar-title')
+  assert.match(src, /tools-query/, 'App.jsx 应将搜索与排序组合成不换行的 tools-query')
+  assert.match(src, /renderGlobalTools/, 'App.jsx 应抽取全局工具按钮渲染 renderGlobalTools')
+  assert.match(src, /displayJobs/, 'App.jsx 任务列表应使用稳定排序 displayJobs')
+  assert.match(src, /translate\/cancel/, 'App.jsx 应接入独立翻译取消接口 translate/cancel')
+  assert.match(src, /听写并翻译选中的/, 'App.jsx 批量选中菜单应支持听写并翻译选中的')
+
+  const settingsSrc = read('client/src/SettingsPage.jsx')
+  assert.match(settingsSrc, /并行转写数/, 'SettingsPage 应提供并行转写数配置')
+  assert.match(settingsSrc, /并行翻译数/, 'SettingsPage 应提供并行翻译数配置')
 })
 
 test('Player bar toggles transcript panel directly without duplicate floating caption menu', () => {
@@ -77,6 +88,20 @@ test('Theme mode switcher, SettingsPage appearance cards, and AddFolderModal are
   assert.match(modalSrc, /<dialog[\s\S]*closedby="any"/, 'AddFolderModal 应使用原生 dialog + closedby="any"')
   assert.match(modalSrc, /folders\/suggestions/, 'AddFolderModal 应探测本机常用目录')
   assert.match(modalSrc, /folders\/preview/, 'AddFolderModal 应支持手动路径实时校验')
+})
+
+test('Plugin entry, SettingsPage heading, and zh locale register display title as Podwave', () => {
+  const pluginSrc = read('client/src/plugin.jsx')
+  assert.match(pluginSrc, /sidebar\.panellist[\s\S]*?label:\s*\(\)\s*=>\s*'Podwave'/, '侧边栏主入口应注册为 Podwave')
+  assert.match(pluginSrc, /settings\.section[\s\S]*?label:\s*\(\)\s*=>\s*'Podwave'/, '设置页分区入口应注册为 Podwave')
+  assert.match(pluginSrc, /button\[aria-label="Podwave"\]/, '侧边栏显隐样式选择器应匹配 Podwave')
+  assert.doesNotMatch(pluginSrc, /label:\s*\(\)\s*=>\s*'播客'/, 'plugin.jsx 不应再把插件入口硬编码为 播客')
+
+  const zhMeta = JSON.parse(read('locale/zh.json'))
+  assert.equal(zhMeta.meta?.title, 'Podwave', 'locale/zh.json meta.title 应为 Podwave')
+
+  const settingsSrc = read('client/src/SettingsPage.jsx')
+  assert.match(settingsSrc, /<h1>Podwave<\/h1>/, 'SettingsPage 标题应显示为 Podwave')
 })
 
 test('package.json ships moss_pkg and persistent Python helper scripts exist', () => {

@@ -69,6 +69,7 @@ test('host: 系统音频采集接口（开始 → 轮询 → 停止 → 保存�
   fs.writeFileSync(
     path.join(DATA_DIR, 'config.json'),
     JSON.stringify({
+      transcribe: { provider: 'api', asrChannel: 'custom-api' },
       api: { base: upstreamBase, key: 'test-key', model: 'test-model' },
       translate: { provider: 'api', providerPinned: true, target: 'zh' },
     }),

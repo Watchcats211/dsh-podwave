@@ -15,9 +15,9 @@ export function jobKey({ type, episodeId, target }) {
 
 function flush() {
   try {
-    const list = [...jobs.values()]
-      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-      .slice(0, MAX_JOBS)
+    const sorted = [...jobs.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    const active = (job) => job.status === 'queued' || job.status === 'running'
+    const list = [...sorted.filter(active), ...sorted.filter((job) => !active(job)).slice(0, MAX_JOBS)]
     fs.mkdirSync(DATA_DIR, { recursive: true })
     const tmp = `${JOBS_PATH}.tmp`
     fs.writeFileSync(tmp, JSON.stringify({ schemaVersion: 1, jobs: list }, null, 2), { mode: 0o600 })
@@ -98,7 +98,8 @@ export function getJobFresh(key) {
   try {
     const data = JSON.parse(fs.readFileSync(JOBS_PATH, 'utf8'))
     const found = (data.jobs || []).find((job) => job && job.key === key)
-    if (found) return found
+    const current = jobs.get(key)
+    if (found && (!current || (found.queuedAt || 0) >= (current.queuedAt || 0))) return found
   } catch {
     /* 读不到就用内存里的 */
   }

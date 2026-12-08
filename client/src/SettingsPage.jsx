@@ -72,7 +72,7 @@ const PRESETS = [
     id: 'cloud',
     title: '省心云端',
     tag: '推荐',
-    desc: '免下载大模型，直接复用 DSH 已接账号与模型，开箱即用。',
+    desc: '无需下载本地模型。请确认所选通道支持语音识别。',
   },
   {
     id: 'offline',
@@ -134,6 +134,8 @@ export default function SettingsPage() {
   const [hotwords, setHotwords] = useState('')
   const [chunkMinutes, setChunkMinutes] = useState(15)
   const [diarize, setDiarize] = useState(true)
+  const [asrConcurrency, setAsrConcurrency] = useState(6)
+  const [translateConcurrency, setTranslateConcurrency] = useState(6)
   const [models, setModels] = useState([])
   const [storage, setStorage] = useState(null)
   const [dirDraft, setDirDraft] = useState('')
@@ -216,6 +218,7 @@ export default function SettingsPage() {
       setHotwords((txData.hotwords || []).join(' '))
       setChunkMinutes(txData.chunkMinutes || 15)
       setDiarize(txData.diarize !== false)
+      setAsrConcurrency(Number.isFinite(Number(txData.concurrency)) ? Number(txData.concurrency) : 6)
       setAsrProviderUi(txData.provider || 'api')
       setAsrChannel(txData.asrChannel || 'auto')
       setRealtime(txData.realtime !== false)
@@ -253,6 +256,7 @@ export default function SettingsPage() {
       setApiBase(trData.apiBase || 'https://api.deepseek.com')
       setApiModel(trData.apiModel || 'deepseek-chat')
       setApiKey('')
+      setTranslateConcurrency(Number.isFinite(Number(trData.concurrency)) ? Number(trData.concurrency) : 6)
       setError('')
 
       if (trData.provider === 'api') {
@@ -350,6 +354,7 @@ export default function SettingsPage() {
       if (typeof data.realtime === 'boolean') setRealtime(data.realtime)
       if (typeof data.diarize === 'boolean') setDiarize(data.diarize)
       if (Number.isFinite(Number(data.chunkMinutes))) setChunkMinutes(Number(data.chunkMinutes))
+      if (Number.isFinite(Number(data.concurrency))) setAsrConcurrency(Number(data.concurrency))
       if (Array.isArray(data.hotwords)) setHotwords(data.hotwords.join(' '))
       if (data.runtime) setTranscribeInfo(data.runtime)
       if (notice) flash(notice)
@@ -369,6 +374,7 @@ export default function SettingsPage() {
       setAutoAfterTranscribe(data.autoAfterTranscribe !== false)
       if (data.apiBase) setApiBase(data.apiBase)
       if (data.apiModel) setApiModel(data.apiModel)
+      if (Number.isFinite(Number(data.concurrency))) setTranslateConcurrency(Number(data.concurrency))
       if (notice) flash(notice)
       return data
     } catch (err) {
@@ -684,7 +690,7 @@ export default function SettingsPage() {
       <style>{css}</style>
       <div className="podwave-settings">
         <header className="settings-head">
-          <h1>播客</h1>
+          <h1>Podwave</h1>
           <p>所有修改自动保存，立即生效。</p>
         </header>
 
@@ -862,13 +868,16 @@ export default function SettingsPage() {
                     }}
                   >
                     <option value="auto">
-                      自动复用 DSH 已接通道{activeAsrChannel ? `（${activeAsrChannel.label}）` : '（未检测到可用通道）'}
+                      跟随 DSH 所选语音模型{asrChannel === 'auto' && activeAsrChannel ? `（${activeAsrChannel.label}）` : '（不自动换通道）'}
                     </option>
+                    {asrChannel !== 'auto' && !asrChannels.some((ch) => ch.id === asrChannel) ? (
+                      <option value={asrChannel}>{asrChannel}（当前不可用）</option>
+                    ) : null}
                     {asrChannels.map((ch) => (
                       <option key={ch.id} value={ch.id}>{ch.label}</option>
                     ))}
                   </select>
-                  <span className="settings-status">{asrReady ? '已就绪' : '需在 DSH 登录或配 Key'}</span>
+                  <span className="settings-status" title={transcribeInfo?.asrError || undefined}>{asrReady ? '已就绪' : '所选通道不可用'}</span>
                 </>
               )}
             </div>
@@ -1086,7 +1095,7 @@ export default function SettingsPage() {
                   patchLive({ saveOnStop: next })
                 }}
               />
-              <span>停止实时字幕时自动保存记录（可在播客左侧「实时记录」回看与导出）</span>
+              <span>停止实时字幕时自动保存记录（可在 Podwave 左侧「实时记录」回看与导出）</span>
             </label>
           </div>
         </section>
@@ -1190,6 +1199,18 @@ export default function SettingsPage() {
                       <span className="settings-status">{hasKey ? '已配置' : '未填写'}</span>
                     )}
                   </label>
+                  <label className="field-row">
+                    <span>并行翻译数</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="12"
+                      value={translateConcurrency}
+                      onChange={(event) => setTranslateConcurrency(event.target.value)}
+                      onBlur={() => patchTranslate({ concurrency: Math.min(12, Math.max(1, Math.round(Number(translateConcurrency) || 6))) })}
+                    />
+                    <span className="settings-status">云端 / DSH 生效，本地模型自动单任务</span>
+                  </label>
                 </div>
               </div>
 
@@ -1218,6 +1239,18 @@ export default function SettingsPage() {
                       onBlur={() => patchTranscribe({ chunkMinutes: Math.min(60, Math.max(1, Number(chunkMinutes) || 15)) })}
                     />
                     <span className="settings-status">仅本地模型生效</span>
+                  </label>
+                  <label className="field-row">
+                    <span>并行转写数</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="12"
+                      value={asrConcurrency}
+                      onChange={(event) => setAsrConcurrency(event.target.value)}
+                      onBlur={() => patchTranscribe({ concurrency: Math.min(12, Math.max(1, Math.round(Number(asrConcurrency) || 6))) })}
+                    />
+                    <span className="settings-status">云端通道生效，本地模型自动单任务</span>
                   </label>
                   <label className="check-row">
                     <input
@@ -1525,7 +1558,7 @@ export default function SettingsPage() {
                         patchUi({ showSidebarPanel: next }, '界面设置已更新')
                       }}
                     />
-                    <span>在 DSH 侧边栏显示「播客」入口</span>
+                    <span>在 DSH 侧边栏显示「Podwave」入口</span>
                   </label>
                 </div>
                 <div className="settings-actions">

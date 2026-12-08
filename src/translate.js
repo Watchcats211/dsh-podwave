@@ -6,14 +6,15 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { DATA_DIR } from './state.js'
-import { readTranscript, saveTranscript } from './transcribe.js'
+import { readTranscript, saveTranslationBatch } from './transcribe.js'
 import { loadModelConfig, modelDir } from './models.js'
 import { buildUserPrompt, translateWithLlama } from './llama.js'
 import { getSection, updateSection } from './config.js'
 import { defaultDshSelection, getDshContext, parseDshRoute, setDshContext as setBridgeContext } from './dsh.js'
-import { getJob, jobKey, upsertJob } from './jobs.js'
+import { flushJobs, getJob, getJobFresh, jobKey, upsertJob } from './jobs.js'
 import { venvPython } from './platform.js'
 import { artifactByDir } from './catalog.js'
+import { Semaphore, clampConcurrency } from './concurrency.js'
 
 // Windows 的虚拟环境是 .venv\Scripts\python.exe，不是 .venv/bin/python。
 const PYTHON = venvPython()
@@ -21,8 +22,17 @@ const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'sc
 const SERVER_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'translate_server.py')
 const DSH_BATCH_SIZE = 40
 const DSH_CONCURRENCY = 3
+const API_TRANSLATE_CONCURRENCY = 3
+const DEFAULT_TRANSLATE_CONCURRENCY = 6
 const LOCAL_BATCH_SIZE = 15
 const LOCAL_WORKER_IDLE_MS = 120_000
+
+const cloudEpisodeSem = new Semaphore(DEFAULT_TRANSLATE_CONCURRENCY)
+const localEpisodeSem = new Semaphore(1)
+const requestSem = new Semaphore(12)
+const localRequestSem = new Semaphore(1)
+let interactiveSession = 0
+const activeTranslations = new Map() // key -> { key, episodeId, target, abortController }
 
 // API 地址/密钥/对话模型统一放在 config.api，转写和翻译共用，用户只填一次。
 // 这里把 api 段叠加到 translate 段上，下游代码照旧读 config.apiBase / apiModel / apiKey。
@@ -64,8 +74,40 @@ export function saveConfig(patch) {
   // 用户亲手选了引擎就记一笔，别让「老配置迁移」下次又改回去。
   if (typeof rest.provider === 'string') rest.providerPinned = true
   if (typeof rest.dshRoute === 'string') rest.dshRoute = rest.dshRoute.trim()
+  if (rest.concurrency !== undefined) {
+    rest.concurrency = clampConcurrency(rest.concurrency, DEFAULT_TRANSLATE_CONCURRENCY, 1, 12)
+  }
   if (Object.keys(rest).length) updateSection('translate', rest)
+  syncTranslateSemaphores()
   return loadConfig()
+}
+
+export function translateConcurrency(provider) {
+  const config = loadConfig()
+  const useProvider = provider || config.provider
+  if (useProvider === 'local') return 1
+  return clampConcurrency(config.concurrency, DEFAULT_TRANSLATE_CONCURRENCY, 1, 12)
+}
+
+function syncTranslateSemaphores() {
+  const limit = translateConcurrency('dsh')
+  cloudEpisodeSem.setLimit(limit)
+  requestSem.setLimit(Math.max(6, Math.min(20, limit * 2)))
+}
+
+export function hasFreeTranslateSlot(provider) {
+  syncTranslateSemaphores()
+  const config = loadConfig()
+  const useProvider = provider || config.provider
+  return (useProvider === 'local' ? localEpisodeSem : cloudEpisodeSem).available
+}
+
+export function acquireTranslateSlot(provider, { priority = false, signal = null } = {}) {
+  syncTranslateSemaphores()
+  const config = loadConfig()
+  const useProvider = provider || config.provider
+  const sem = useProvider === 'local' ? localEpisodeSem : cloudEpisodeSem
+  return sem.acquire({ priority, signal, abortMessage: '用户取消了翻译' })
 }
 
 // 默认翻译通道走 DeepSeek Harness 自己的模型：插件不再单独存 API 地址、密钥和模型名，
@@ -153,11 +195,24 @@ async function requestDshBatch(llm, route, batch, target, { signal, sessionId = 
   return single ? new Map([[1, single]]) : new Map()
 }
 
-export async function translateWithDsh(items, target, { onBatch, shouldContinue = () => true, concurrency = DSH_CONCURRENCY, batchSize = DSH_BATCH_SIZE } = {}) {
+export async function translateWithDsh(
+  items,
+  target,
+  {
+    onBatch,
+    shouldContinue = () => true,
+    concurrency = DSH_CONCURRENCY,
+    batchSize = DSH_BATCH_SIZE,
+    signal = null,
+    sessionPrefix = DSH_SESSION,
+    priority = false,
+  } = {},
+) {
   const llm = getDshContext()?.get?.('llm')
   const route = dshSelection()
   if (!llm || !route) throw Object.assign(new Error('当前没有可用的 DSH 模型，先在 DSH 里选一个模型'), { status: 503 })
   if (!items.length) return new Map()
+  if (signal?.aborted) throw new Error('翻译已取消')
 
   const batches = []
   for (let start = 0; start < items.length; start += batchSize) {
@@ -166,6 +221,8 @@ export async function translateWithDsh(items, target, { onBatch, shouldContinue 
 
   const result = new Map()
   const abortController = new AbortController()
+  const onExternalAbort = () => abortController.abort()
+  if (signal) signal.addEventListener('abort', onExternalAbort, { once: true })
   let nextIndex = 0
   let notifyChain = Promise.resolve()
   let firstError = null
@@ -179,10 +236,10 @@ export async function translateWithDsh(items, target, { onBatch, shouldContinue 
 
   const workerCount = Math.min(Math.max(1, concurrency), batches.length)
   const worker = async (workerIndex) => {
-    const sessionId = workerIndex === 0 ? DSH_SESSION : `${DSH_SESSION}-${workerIndex}`
+    const sessionId = workerIndex === 0 ? sessionPrefix : `${sessionPrefix}-${workerIndex}`
     for (;;) {
-      if (firstError || abortController.signal.aborted) return
-      if (!shouldContinue()) {
+      if (firstError) return
+      if (abortController.signal.aborted || !shouldContinue()) {
         const err = new Error('翻译已取消')
         if (!firstError) firstError = err
         abortController.abort()
@@ -192,7 +249,10 @@ export async function translateWithDsh(items, target, { onBatch, shouldContinue 
       nextIndex += 1
       if (index >= batches.length) return
       const batch = batches[index]
-      const parsed = await requestDshBatch(llm, route, batch, target, { signal: abortController.signal, sessionId })
+      const parsed = await requestSem.run(
+        () => requestDshBatch(llm, route, batch, target, { signal: abortController.signal, sessionId }),
+        { priority, signal: abortController.signal, abortMessage: '翻译已取消' },
+      )
       const batchMap = new Map()
       batch.forEach((line, lineIndex) => {
         const value = parsed.get(lineIndex + 1)
@@ -206,19 +266,25 @@ export async function translateWithDsh(items, target, { onBatch, shouldContinue 
   }
 
   try {
-    await Promise.all(
+    const outcomes = await Promise.allSettled(
       Array.from({ length: workerCount }, (_, workerIndex) =>
         worker(workerIndex).catch((err) => {
           if (!firstError) firstError = err
-          abortController.abort()
+          if (abortController.signal.aborted || !shouldContinue()) abortController.abort()
           throw err
         }),
       ),
     )
+    if (!firstError) {
+      const rejected = outcomes.find((item) => item.status === 'rejected')
+      if (rejected) firstError = rejected.reason
+    }
   } finally {
+    if (signal) signal.removeEventListener('abort', onExternalAbort)
     await notifyChain.catch(() => {})
   }
 
+  if (firstError) throw firstError
   if (!result.size) throw new Error('模型没有返回可解析的译文')
   return result
 }
@@ -263,6 +329,7 @@ export function publicConfig() {
     hasApiKey: Boolean(config.apiKey),
     localModel: local.name,
     localReady: local.ready,
+    concurrency: clampConcurrency(config.concurrency, DEFAULT_TRANSLATE_CONCURRENCY, 1, 12),
   }
 }
 
@@ -381,26 +448,54 @@ export function missingNumberedItems(batch, parsed) {
   return missing
 }
 
-async function fetchWithRetry(url, init, { attempts = 3, timeoutMs = 120000 } = {}) {
+function waitBackoff(ms, signal) {
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function fetchWithRetry(url, init, { attempts = 3, timeoutMs = 120000, signal = null } = {}) {
+  if (signal?.aborted) throw new Error('翻译已取消')
   let lastError = null
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
+      const timeoutSignal = AbortSignal.timeout(timeoutMs)
+      const reqSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+      const response = await fetch(url, { ...init, signal: reqSignal })
       if (response.status === 429 || response.status >= 500) {
         const detail = await response.text().catch(() => '')
         lastError = new Error(`翻译 API ${response.status}：${detail.slice(0, 200)}`)
+        let delayMs = attempt * 1500
+        if (response.status === 429) {
+          const sec = Number(response.headers?.get?.('retry-after'))
+          if (Number.isFinite(sec) && sec > 0) {
+            delayMs = Math.max(500, Math.min(8000, Math.round(sec * 1000)))
+          }
+        }
         if (attempt < attempts) {
-          await new Promise((resolve) => setTimeout(resolve, attempt * 1500))
+          await waitBackoff(delayMs, signal)
+          if (signal?.aborted) throw new Error('翻译已取消')
           continue
         }
         throw lastError
       }
       return response
     } catch (error) {
+      if (signal?.aborted) throw new Error('翻译已取消')
       lastError = error
       const retryable = error?.name === 'TimeoutError' || /fetch failed|network|ECONN|ETIMEDOUT/i.test(String(error?.message || error))
       if (retryable && attempt < attempts) {
-        await new Promise((resolve) => setTimeout(resolve, attempt * 1500))
+        await waitBackoff(attempt * 1500, signal)
+        if (signal?.aborted) throw new Error('翻译已取消')
         continue
       }
       throw error
@@ -409,23 +504,28 @@ async function fetchWithRetry(url, init, { attempts = 3, timeoutMs = 120000 } = 
   throw lastError
 }
 
-async function requestApiBatch(batch, system, config) {
+async function requestApiBatch(batch, system, config, { signal = null } = {}) {
+  if (signal?.aborted) throw new Error('翻译已取消')
   const content = batch.map((line, index) => `${index + 1}. ${line.text}`).join('\n')
-  const response = await fetchWithRetry(`${config.apiBase.replace(/\/+$/, '')}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${config.apiKey}`,
+  const response = await fetchWithRetry(
+    `${config.apiBase.replace(/\/+$/, '')}/chat/completions`,
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: config.apiModel,
+        temperature: 0.2,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content },
+        ],
+      }),
     },
-    body: JSON.stringify({
-      model: config.apiModel,
-      temperature: 0.2,
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content },
-      ],
-    }),
-  })
+    { signal },
+  )
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
     throw new Error(`翻译 API ${response.status}：${detail.slice(0, 200)}`)
@@ -441,33 +541,95 @@ async function requestApiBatch(batch, system, config) {
   if (batch.length > 1) {
     const mid = Math.ceil(batch.length / 2)
     const merged = new Map()
-    for (const [index, text] of await requestApiBatch(batch.slice(0, mid), system, config)) merged.set(index, text)
-    for (const [index, text] of await requestApiBatch(batch.slice(mid), system, config)) merged.set(index + mid, text)
+    for (const [index, text] of await requestApiBatch(batch.slice(0, mid), system, config, { signal })) merged.set(index, text)
+    for (const [index, text] of await requestApiBatch(batch.slice(mid), system, config, { signal })) merged.set(index + mid, text)
     return merged
   }
   const single = String(parsed.get(1) || '').trim()
   return single ? new Map([[1, single]]) : new Map()
 }
 
-export async function translateWithApi(items, target, config, { onBatch, shouldContinue = () => true } = {}) {
+export async function translateWithApi(
+  items,
+  target,
+  config,
+  { onBatch, shouldContinue = () => true, concurrency = API_TRANSLATE_CONCURRENCY, batchSize = 20, signal = null, priority = false } = {},
+) {
   const language = target === 'zh' ? 'Simplified Chinese' : 'English'
   const system = `You are a professional subtitle translator. Translate each numbered line into ${language}. Preserve proper names, numbers and terminology. Output only numbered lines in the format "1. translation".`
-  const result = new Map()
-  const batchSize = 20
-  let incomplete = 0
+  if (!items.length) return new Map()
+  if (signal?.aborted) throw new Error('翻译已取消')
+
+  const batches = []
   for (let start = 0; start < items.length; start += batchSize) {
-    if (!shouldContinue()) throw new Error('翻译已取消')
-    const batch = items.slice(start, start + batchSize)
-    const parsed = await requestApiBatch(batch, system, config)
-    const missing = missingNumberedItems(batch, parsed)
-    incomplete += missing.length
-    batch.forEach((line, index) => {
-      const text = parsed.get(index + 1)
-      if (text) result.set(line.id, text)
-    })
-    // 先落盘当前批，后续 API 失败时不会把前面成功的译文一起丢掉。
-    await onBatch?.(parsed, batch)
+    batches.push(items.slice(start, start + batchSize))
   }
+
+  const result = new Map()
+  const abortController = new AbortController()
+  const onExternalAbort = () => abortController.abort()
+  if (signal) signal.addEventListener('abort', onExternalAbort, { once: true })
+  let nextIndex = 0
+  let incomplete = 0
+  let firstError = null
+  let notifyChain = Promise.resolve()
+
+  const enqueueSave = (parsed, batch) => {
+    if (!onBatch) return Promise.resolve()
+    const runSave = notifyChain.then(() => onBatch(parsed, batch))
+    notifyChain = runSave.catch(() => {})
+    return runSave
+  }
+
+  const workerCount = Math.min(Math.max(1, concurrency), batches.length)
+  const worker = async () => {
+    for (;;) {
+      if (firstError) return
+      if (abortController.signal.aborted || !shouldContinue()) {
+        const err = new Error('翻译已取消')
+        if (!firstError) firstError = err
+        abortController.abort()
+        throw err
+      }
+      const index = nextIndex
+      nextIndex += 1
+      if (index >= batches.length) return
+      const batch = batches[index]
+      const parsed = await requestSem.run(
+        () => requestApiBatch(batch, system, config, { signal: abortController.signal }),
+        { priority, signal: abortController.signal, abortMessage: '翻译已取消' },
+      )
+      const missing = missingNumberedItems(batch, parsed)
+      incomplete += missing.length
+      batch.forEach((line, lineIndex) => {
+        const text = parsed.get(lineIndex + 1)
+        if (text) result.set(line.id, text)
+      })
+      // 先落盘当前批，后续 API 失败时不会把前面成功的译文一起丢掉。
+      await enqueueSave(parsed, batch)
+    }
+  }
+
+  try {
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: workerCount }, () =>
+        worker().catch((err) => {
+          if (!firstError) firstError = err
+          if (abortController.signal.aborted || !shouldContinue()) abortController.abort()
+          throw err
+        }),
+      ),
+    )
+    if (!firstError) {
+      const rejected = outcomes.find((item) => item.status === 'rejected')
+      if (rejected) firstError = rejected.reason
+    }
+  } finally {
+    if (signal) signal.removeEventListener('abort', onExternalAbort)
+    await notifyChain.catch(() => {})
+  }
+
+  if (firstError) throw firstError
   if (incomplete) {
     const error = new Error(`API 返回不完整：${incomplete} 行缺少编号译文；已保存其它行，可重试缺失部分`)
     error.incomplete = incomplete
@@ -652,12 +814,12 @@ async function requestLocalMlxBatch(dir, batch, target) {
   return runOneShotLocal(dir, batch, target)
 }
 
-async function translateWithLocal(items, target, { onBatch, shouldContinue = () => true } = {}) {
+async function translateWithLocal(items, target, { onBatch, shouldContinue = () => true, signal = null } = {}) {
   const model = currentLocalModel()
   const result = new Map()
   if (model.engine === 'llama') {
     for (let start = 0; start < items.length; start += LOCAL_BATCH_SIZE) {
-      if (!shouldContinue()) throw new Error('翻译已取消')
+      if (signal?.aborted || !shouldContinue()) throw new Error('翻译已取消')
       const batch = items.slice(start, start + LOCAL_BATCH_SIZE)
       const parsed = await translateWithLlamaAligned(batch, target)
       const batchMap = new Map()
@@ -673,7 +835,7 @@ async function translateWithLocal(items, target, { onBatch, shouldContinue = () 
     return result
   }
   for (let start = 0; start < items.length; start += LOCAL_BATCH_SIZE) {
-    if (!shouldContinue()) throw new Error('翻译已取消')
+    if (signal?.aborted || !shouldContinue()) throw new Error('翻译已取消')
     const batch = items.slice(start, start + LOCAL_BATCH_SIZE)
     const parsed = await requestLocalMlxBatch(model.dir, batch, target)
     const batchMap = new Map()
@@ -695,7 +857,11 @@ async function translateWithLocal(items, target, { onBatch, shouldContinue = () 
  * 实时字幕和自动翻译共用它：确保「走哪条通道」与整集翻译完全一致。
  * provider 显式传入时以传入的为准；onBatch 统一收到 `(batchMap, batch)`。
  */
-export async function translateItems(items, target = 'zh', { provider, onBatch, shouldContinue } = {}) {
+export async function translateItems(
+  items,
+  target = 'zh',
+  { provider, onBatch, shouldContinue, signal = null, sessionSlot = null, priority = false } = {},
+) {
   const list = (items || []).filter((item) => item && item.id !== undefined && String(item.text || '').trim())
   if (!list.length) return new Map()
   const config = loadConfig()
@@ -712,10 +878,14 @@ export async function translateItems(items, target = 'zh', { provider, onBatch, 
           if (translated.size) await onBatch(translated, batch)
         }
       : undefined
-    return translateWithApi(list, target, config, { onBatch: apiOnBatch, shouldContinue })
+    return translateWithApi(list, target, config, { onBatch: apiOnBatch, shouldContinue, signal, priority })
   }
-  if (useProvider === 'local') return translateWithLocal(list, target, { onBatch, shouldContinue })
-  return translateWithDsh(list, target, { onBatch, shouldContinue })
+  if (useProvider === 'local') {
+    return localRequestSem.run(() => translateWithLocal(list, target, { onBatch, shouldContinue, signal }), { signal, priority })
+  }
+  const sessionPrefix = sessionSlot === null ? `${DSH_SESSION}-live${++interactiveSession}`
+    : sessionSlot > 0 ? `${DSH_SESSION}-e${sessionSlot}` : DSH_SESSION
+  return translateWithDsh(list, target, { onBatch, shouldContinue, signal, sessionPrefix, priority })
 }
 
 function translationKey(episodeId, target) {
@@ -743,7 +913,7 @@ export async function startTranslation(episodeId, { target = 'zh', provider, for
   const key = translationKey(episodeId, target)
   const current = getJob(key)
   // 已有任务在跑时不重复开一个（避免重复计费），直接把当前状态回给调用方。
-  if (current && (current.status === 'queued' || current.status === 'running')) {
+  if (activeTranslations.has(key) || (current && (current.status === 'queued' || current.status === 'running'))) {
     return getTranslationState(episodeId, target)
   }
 
@@ -762,42 +932,134 @@ export async function startTranslation(episodeId, { target = 'zh', provider, for
     }
   }
 
-  upsertJob({ key, type: 'translate', episodeId, target, provider: useProvider, status: 'running', startedAt: Date.now(), finishedAt: null, progress: { done: 0, total: pending.length }, error: null })
+  const slotFree = hasFreeTranslateSlot(useProvider)
+  const abortController = new AbortController()
+  activeTranslations.set(key, { key, episodeId, target, abortController })
+
+  upsertJob({
+    key,
+    type: 'translate',
+    episodeId,
+    episodeTitle: transcript.title || '',
+    target,
+    provider: useProvider,
+    status: slotFree ? 'running' : 'queued',
+    stage: slotFree ? 'translating' : 'queued',
+    queuedAt: Date.now(),
+    startedAt: slotFree ? Date.now() : null,
+    finishedAt: null,
+    progress: { done: 0, total: pending.length, percent: 0, unit: 'lines' },
+    error: null,
+  })
 
   ;(async () => {
     let saved = 0
-    const saveBatch = async (mapping) => {
-      if (!mapping.size) return
-      const fresh = await readTranscript(episodeId)
-      if (!fresh) throw new Error('转写记录不见了')
-      let batchDone = 0
-      for (const line of fresh.lines) {
-        const text = mapping.get(line.id)
-        if (text) {
-          line.translations = { ...(line.translations || {}), [target]: text }
-          batchDone += 1
-        }
+    let slot = null
+    const saveBatch = async (mapping, batch) => {
+      saved += await saveTranslationBatch(episodeId, target, useProvider, batch, mapping, abortController.signal)
+      const pct = Math.min(99.5, Math.round((saved / Math.max(1, pending.length)) * 1000) / 10)
+      if (!abortController.signal.aborted && getJob(key)?.status !== 'cancelled') {
+        upsertJob({ key, stage: 'translating', progress: { done: saved, total: pending.length, percent: pct, unit: 'lines' } })
       }
-      fresh.providers = { ...(fresh.providers || {}), [target]: useProvider }
-      await saveTranscript(fresh)
-      saved += batchDone
-      upsertJob({ key, progress: { done: saved, total: pending.length } })
     }
     try {
+      slot = await acquireTranslateSlot(useProvider, { signal: abortController.signal })
+      if (abortController.signal.aborted || getJob(key)?.status === 'cancelled') {
+        throw new Error('用户取消了翻译')
+      }
+      upsertJob({ key, status: 'running', stage: 'translating', startedAt: Date.now() })
       const items = pending.map((line) => ({ id: line.id, text: line.text }))
       await translateItems(items, target, {
         provider: useProvider,
-        onBatch: async (translated) => saveBatch(translated),
+        signal: abortController.signal,
+        sessionSlot: slot.slotIndex,
+        shouldContinue: () => !abortController.signal.aborted && getJob(key)?.status !== 'cancelled',
+        onBatch: saveBatch,
       })
-      upsertJob({ key, status: 'done', finishedAt: Date.now(), progress: { done: saved, total: pending.length }, error: null })
+      const disk = getJobFresh(key)
+      if (abortController.signal.aborted || disk?.status === 'cancelled' || disk?.stage === 'cancelling') {
+        throw new Error('用户取消了翻译')
+      }
+      upsertJob({
+        key,
+        status: 'done',
+        stage: 'done',
+        finishedAt: Date.now(),
+        progress: { done: saved, total: pending.length, percent: 100, unit: 'lines' },
+        error: null,
+      })
     } catch (error) {
-      const message = error.message || String(error)
-      console.error(`[dsh-podwave] translation failed (${episodeId}, ${target}, ${useProvider}, ${saved}/${pending.length} saved): ${message}`)
-      upsertJob({ key, status: 'error', finishedAt: Date.now(), progress: { done: saved, total: pending.length }, error: message })
+      const disk = getJobFresh(key)
+      const cancelled = abortController.signal.aborted || disk?.status === 'cancelled' || disk?.stage === 'cancelling'
+      const pct = Math.round((saved / Math.max(1, pending.length)) * 1000) / 10
+      if (cancelled) {
+        upsertJob({
+          key,
+          status: 'cancelled',
+          stage: 'cancelled',
+          finishedAt: Date.now(),
+          progress: { done: saved, total: pending.length, percent: pct, unit: 'lines' },
+          error: '用户取消了翻译',
+        })
+      } else {
+        const message = error.message || String(error)
+        console.error(`[dsh-podwave] translation failed (${episodeId}, ${target}, ${useProvider}, ${saved}/${pending.length} saved): ${message}`)
+        upsertJob({
+          key,
+          status: 'error',
+          stage: 'error',
+          finishedAt: Date.now(),
+          progress: { done: saved, total: pending.length, percent: pct, unit: 'lines' },
+          error: message,
+        })
+      }
+    } finally {
+      slot?.release()
+      activeTranslations.delete(key)
+      flushJobs()
     }
   })()
 
   return getTranslationState(episodeId, target)
+}
+
+export function cancelTranslation(episodeId, target = 'zh') {
+  const key = translationKey(episodeId, target)
+  const job = getJob(key)
+  if (!job) return { status: 'none' }
+  if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled') {
+    return { status: job.status }
+  }
+  const active = activeTranslations.get(key)
+  if (active) {
+    active.abortController.abort()
+  }
+  upsertJob({
+    key,
+    status: 'cancelled',
+    stage: 'cancelled',
+    finishedAt: Date.now(),
+    error: '用户取消了翻译',
+  })
+  flushJobs()
+  return { status: 'cancelled' }
+}
+
+export function stopAllTranslations() {
+  for (const entry of activeTranslations.values()) {
+    entry.abortController.abort()
+    const disk = getJobFresh(entry.key) || getJob(entry.key)
+    if (disk && (disk.status === 'queued' || disk.status === 'running')) {
+      upsertJob({
+        key: entry.key,
+        status: 'cancelled',
+        stage: 'cancelled',
+        finishedAt: Date.now(),
+        error: '翻译已停止（插件重新加载），已保存的译文保留，可以重试续翻',
+      })
+    }
+  }
+  flushJobs()
 }
 
 // 单行重翻：某一行翻得不对时，只重翻这一行（一次调用，成本可忽略），不动别的行。
@@ -816,17 +1078,14 @@ export async function translateLine(episodeId, lineId, { target = 'zh', provider
     throw Object.assign(new Error('本地翻译模型还没下载好'), { status: 503 })
   }
   const items = [{ id: line.id, text: line.text }]
-  const mapping = await translateItems(items, target, { provider: useProvider })
+  const mapping = await translateItems(items, target, { provider: useProvider, priority: true })
   const text = mapping?.get?.(line.id)
   if (!text) throw Object.assign(new Error('这一行没有拿到译文，可以稍后再试'), { status: 502 })
-  // 重新读一遍再写，避免把翻译期间用户手动编辑的内容盖掉。
+  if (!(await saveTranslationBatch(episodeId, target, useProvider, items, mapping))) {
+    throw Object.assign(new Error('这一行已修改，请重新翻译'), { status: 409 })
+  }
   const fresh = await readTranscript(episodeId)
-  const target2 = fresh?.lines?.find((item) => String(item.id) === String(lineId))
-  if (!target2) throw Object.assign(new Error('这一行已经不在字幕里了'), { status: 409 })
-  target2.translations = { ...(target2.translations || {}), [target]: text }
-  fresh.providers = { ...(fresh.providers || {}), [target]: useProvider }
-  await saveTranscript(fresh)
-  return { line: target2, translation: text, provider: useProvider }
+  return { line: fresh?.lines.find((item) => String(item.id) === String(lineId)), translation: text, provider: useProvider }
 }
 
 // 后端以 transcript 为准统计「已翻/待翻」，并保留持久 job 的错误与进度。

@@ -133,9 +133,10 @@ test('dsh-deepseek-account ASR channel works without api.key and rejects token o
 
   try {
     updateSection('api', { key: '', base: 'https://api.deepseek.com' })
-    updateSection('transcribe', { provider: 'api', asrChannel: 'auto' })
+    updateSection('transcribe', { provider: 'api', asrChannel: 'dsh-deepseek-account' })
     dsh.setDshContext({
       get(name) {
+        if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash' }) }
         if (name === 'loader') {
           return {
             entries: () => [
@@ -158,11 +159,18 @@ test('dsh-deepseek-account ASR channel works without api.key and rejects token o
     })
 
     await dsh.ensureDshAsrReady({ force: true })
+    const wavFile = writeTmpWav()
+    // OC Go 对话模型不能偷偷借用已登录的 DeepSeek 官方语音服务。
+    updateSection('transcribe', { asrChannel: 'auto' })
+    await assert.rejects(() => asrApi.transcribeChunk(wavFile), /dsh-opencode-go.*没有匹配/)
+    updateSection('transcribe', { asrChannel: 'dsh-openai:dsh-opencode-go' })
+    await assert.rejects(() => asrApi.transcribeChunk(wavFile), /不可用.*不会切换/)
+    assert.equal(requests.length, 0)
+    updateSection('transcribe', { asrChannel: 'dsh-deepseek-account' })
     const cfg = asrApi.asrApiConfig()
     assert.equal(cfg.hasKey, true)
     assert.equal(cfg.activeChannel?.id, 'dsh-deepseek-account')
 
-    const wavFile = writeTmpWav()
     const res = await asrApi.transcribeChunk(wavFile, cfg)
     assert.equal(res.text, 'Hello from DSH account.')
     assert.equal(requests[0].headers['x-dsh-auth-token'], 'acct-tok')
@@ -193,6 +201,7 @@ test('dsh-deepseek-key, dsh-speech, and dsh-openai ASR channels execute properly
     const speechCalls = []
     dsh.setDshContext({
       get(name) {
+        if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'openai', model: 'whisper-1' }) }
         if (name === 'llm') {
           return {
             listProviders: () => [{ id: 'openai', name: 'OpenAI' }],
@@ -237,7 +246,7 @@ test('dsh-deepseek-key, dsh-speech, and dsh-openai ASR channels execute properly
     await dsh.ensureDshAsrReady({ force: true })
     const wavFile = writeTmpWav(true)
 
-    updateSection('transcribe', { provider: 'api', asrChannel: 'auto' })
+    updateSection('transcribe', { provider: 'api', asrChannel: 'dsh-deepseek-key' })
     let cfg = asrApi.asrApiConfig()
     assert.equal(cfg.activeChannel?.id, 'dsh-deepseek-key')
     let r = await asrApi.transcribeChunk(wavFile, cfg)
@@ -259,6 +268,12 @@ test('dsh-deepseek-key, dsh-speech, and dsh-openai ASR channels execute properly
     assert.equal(seen[1].auth, 'Bearer sk-openai-dsh')
     assert.ok(seen[1].url.endsWith('/v1/audio/transcriptions'))
     assert.ok(seen[1].body.includes('whisper-1'))
+
+    updateSection('transcribe', { asrChannel: 'auto' })
+    cfg = asrApi.asrApiConfig()
+    assert.equal(cfg.activeChannel?.id, 'dsh-openai:openai')
+    assert.equal((await asrApi.transcribeChunk(wavFile, cfg)).text, 'Whisper text')
+    assert.ok(seen[2].url.endsWith('/v1/audio/transcriptions'))
   } finally {
     await new Promise((resolve) => upstream.close(resolve))
   }
@@ -266,7 +281,7 @@ test('dsh-deepseek-key, dsh-speech, and dsh-openai ASR channels execute properly
 
 test('host exposes /api/dsh/models and live captions work with zero local api.key', async () => {
   updateSection('api', { key: '' })
-  updateSection('transcribe', { provider: 'api', asrChannel: 'auto' })
+  updateSection('transcribe', { provider: 'api', asrChannel: 'dsh-deepseek-account' })
   updateSection('translate', { provider: 'dsh', dshRoute: '' })
 
   let handler = null
