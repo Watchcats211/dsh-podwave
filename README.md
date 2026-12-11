@@ -4,7 +4,9 @@ DeepSeek Harness 的本地播客播放器插件：在 DSH 侧栏里播放硬盘�
 
 音频只从本地磁盘读取，不上传、不依赖订阅源。翻译默认直接用 DSH 里正在用的那个模型（不用另填 key）；转写默认走 DeepSeek API，填一次 key 就行，也可以切到本地模型（MOSS / SenseVoice），离线运行。
 
-![单集详情：封面 + 双语字幕](docs/screenshot-detail.png)
+![Podwave 0.18 单集详情：节目封面与中英双语字幕](docs/screenshot-detail.png)
+
+*截图使用虚构节目和示例字幕。*
 
 ## 功能
 
