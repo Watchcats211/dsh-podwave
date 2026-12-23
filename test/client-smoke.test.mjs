@@ -80,9 +80,13 @@ test('Theme mode switcher, SettingsPage appearance cards, and AddFolderModal are
   const themeSrc = read('client/src/lib/theme.js')
   assert.match(themeSrc, /'system'.*'light'.*'dark'|VALID_MODES/, 'theme.js 应支持 system / light / dark 三态')
   assert.match(themeSrc, /useThemeControl/, 'theme.js 应导出 useThemeControl')
+  assert.match(themeSrc, /HostThemeProvider/, 'theme.js 应通过 DSH 标准 useTheme prop 读取宿主主题')
+  assert.match(themeSrc, /active\.colorScheme|selectHostScheme/, '主题判断应使用 DSH ThemeSnapshot 的 active.colorScheme')
 
   const settingsSrc = read('client/src/SettingsPage.jsx')
   assert.match(settingsSrc, /外观模式/, '设置页应包含明/暗/跟随系统外观切换卡片')
+  const pluginSrc = read('client/src/plugin.jsx')
+  assert.match(pluginSrc, /HostThemeProvider[\s\S]*?useTheme=\{useTheme\}/, 'Slot 入口应把标准 useTheme 传给主题桥接')
 
   const modalSrc = read('client/src/components/AddFolderModal.jsx')
   assert.match(modalSrc, /<dialog[\s\S]*closedby="any"/, 'AddFolderModal 应使用原生 dialog + closedby="any"')

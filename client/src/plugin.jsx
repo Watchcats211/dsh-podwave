@@ -1,7 +1,7 @@
 import React from 'react'
 import css from './styles.prefixed.css'
 import App from './App.jsx'
-import { useTheme } from './lib/theme.js'
+import { HostThemeProvider, useThemeControl } from './lib/theme.js'
 import SettingsPage from './SettingsPage.jsx'
 
 function PodcastIcon({ size = 16 }) {
@@ -16,8 +16,8 @@ function PodcastIcon({ size = 16 }) {
   )
 }
 
-function PodwavePage() {
-  const theme = useTheme()
+function PodwaveFrame() {
+  const { theme } = useThemeControl()
   return (
     <div className="podwave-root" data-pw-theme={theme}>
       <style>{css}</style>
@@ -26,12 +26,28 @@ function PodwavePage() {
   )
 }
 
+function PodwavePage({ useTheme }) {
+  return (
+    <HostThemeProvider useTheme={useTheme}>
+      <PodwaveFrame />
+    </HostThemeProvider>
+  )
+}
+
+function PodwaveSettingsPage({ useTheme }) {
+  return (
+    <HostThemeProvider useTheme={useTheme}>
+      <SettingsPage />
+    </HostThemeProvider>
+  )
+}
+
 function apply(ctx) {
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: 'podwave' }, PodwavePage))
   ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
       { name: 'settings.section', id: 'podwave', order: 40, label: () => 'Podwave' },
-      SettingsPage,
+      PodwaveSettingsPage,
     ),
   )
 

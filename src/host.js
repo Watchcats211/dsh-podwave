@@ -363,9 +363,12 @@ function imageExtension(buffer) {
   return ''
 }
 
-function requestRejection(ctx, req) {
+// DSH 0.2.2-rc.2 起路由准入由 WebServer + Connection 自动执行（route.auth 默认
+// required），旧的 connection.requestRejection 已移除。保留它只给尚未升级的
+// DSH 0.2.1/0.2.2 旧版本做兼容；新版本上 WebServer 已先验过准入，这里直接放行。
+function legacyRequestRejection(ctx, req) {
   const connection = ctx.get('connection')
-  if (typeof connection?.requestRejection !== 'function') return 403
+  if (typeof connection?.requestRejection !== 'function') return null
   return connection.requestRejection({ headers: req.headers })
 }
 
@@ -2027,7 +2030,7 @@ async function route(ctx, req, res) {
 }
 
 export default {
-  inject: ['webServer', 'connection'],
+  inject: ['webServer'],
   apply(ctx) {
     // 字幕窗里的操作：拖滑块写回配置（夹取范围），点 ✕ 结束这次监听。
     onCaptionWindowEvent((payload) => {
@@ -2102,9 +2105,12 @@ export default {
         ctx.webServer.register({
           kind: 'prefix',
           path: '/podwave',
+          // DSH 0.3：默认 required；显式声明后由宿主完成令牌/Cookie 校验与来源检查，
+          // 再把已准入的 Peer 作为第三个参数传进来。探测请求同样受保护。
+          auth: 'required',
           handler: async (req, res) => {
             try {
-              const rejection = requestRejection(ctx, req)
+              const rejection = legacyRequestRejection(ctx, req)
               if (rejection) {
                 json(res, rejection, { error: '未授权' })
                 return

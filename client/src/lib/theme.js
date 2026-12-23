@@ -1,7 +1,32 @@
-import { useCallback, useEffect, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react'
 
 export const THEME_STORAGE_KEY = 'podwave:themeMode'
 const VALID_MODES = new Set(['system', 'light', 'dark'])
+
+// DSH 0.3 的 Slot 组件都会收到标准 prop useTheme；用它代替读 DOM 猜测宿主明暗。
+const HostThemeContext = createContext(null)
+
+function selectHostScheme(snapshot) {
+  if (!snapshot?.active) return undefined
+  return snapshot.active.colorScheme === 'light' ? 'light' : snapshot.active.colorScheme === 'dark' ? 'dark' : undefined
+}
+
+function DshThemeProbe({ useTheme, children }) {
+  const scheme = useTheme(selectHostScheme)
+  return React.createElement(
+    HostThemeContext.Provider,
+    { value: scheme === 'light' || scheme === 'dark' ? scheme : null },
+    children,
+  )
+}
+
+/** Slot 入口用：从 DSH 标准 useTheme prop 读取颜色方案并交给内部组件；无此 prop 时退回本地探测。 */
+export function HostThemeProvider({ useTheme, children }) {
+  if (typeof useTheme === 'function') {
+    return React.createElement(DshThemeProbe, { useTheme }, children)
+  }
+  return React.createElement(HostThemeContext.Provider, { value: null }, children)
+}
 
 function normalizeMode(value) {
   return VALID_MODES.has(value) ? value : 'system'
@@ -93,6 +118,7 @@ export function setThemeModeGlobal(nextMode, { persistRemote = true } = {}) {
 
 // 提供完整外观控制：{ theme: 'light'|'dark', mode: 'system'|'light'|'dark', systemTheme: 'light'|'dark', setMode }
 export function useThemeControl() {
+  const hostTheme = useContext(HostThemeContext)
   const [systemTheme, setSystemTheme] = useState(readTheme)
   const [mode, setModeState] = useState(readStoredThemeMode)
 
@@ -155,7 +181,7 @@ export function useThemeControl() {
     setModeState(normalized)
   }, [])
 
-  const theme = mode === 'system' ? systemTheme : mode
+  const theme = mode === 'system' ? (hostTheme || systemTheme) : mode
   return { theme, mode, systemTheme, setMode }
 }
 

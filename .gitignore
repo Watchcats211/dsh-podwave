@@ -7,5 +7,6 @@ client/src/styles.prefixed.css
 __pycache__/
 *.pyc
 # 模型（5 GB 量级）默认下载到项目里的 models/，不纳入版本控制
-models/
+# 模型目录可能是本机符号链接（例如指向外置卷），不带斜杠才能同时忽略目录和符号链接。
+models
 design-demos/redesign/

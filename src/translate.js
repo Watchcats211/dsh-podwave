@@ -171,7 +171,8 @@ async function requestDshBatch(llm, route, batch, target, { signal, sessionId = 
     ...call.config,
     system: DSH_SYSTEM_PROMPT,
     messages: [
-      { role: 'user', content: [{ type: 'text', text: buildUserPrompt(batch, target) }], source: { kind: 'dsh-podwave' } },
+      // DSH 0.3 的一次性用户输入不需要（也不应携带）持久消息的 id/source。
+      { role: 'user', content: [{ type: 'text', text: buildUserPrompt(batch, target) }] },
     ],
     sessionId,
     ...(signal ? { signal } : {}),

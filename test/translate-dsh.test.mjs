@@ -67,6 +67,7 @@ test('translateWithDsh parses numbered output into a line map', async () => {
   const options = calls.find((entry) => entry && entry.messages)
   assert.equal(options.sessionId, 'dsh-podwave-translate')
   assert.match(options.messages[0].content[0].text, /逐条翻译为中文/)
+  assert.equal(options.messages[0].source, undefined, '一次性用户消息不应带旧版 source 字段（DSH 0.3 RequestUserInput）')
 })
 
 test('translateWithDsh fails loudly when DSH has no usable model', async () => {

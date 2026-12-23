@@ -1,3 +1,15 @@
+## 0.19.0 — 2026-12-23
+
+适配 DeepSeek Harness 0.3（`0.3.0-rc.4` 及以上）。
+
+- **路由鉴权迁移**：DSH 0.3 移除了 `connection.requestRejection`，改为在 `webServer.register` 声明的 `auth` 策略上完成准入。`/podwave` 路由现显式声明 `auth: 'required'`，修复升级后 Podwave 全部接口显示「未授权」的问题；旧版 DSH 的 `requestRejection` 只作为兼容回退保留。
+- **宿主配置读取**：跨插件读取 `llm-deepseek-account`、`llm-deepseek`、`llm-pi-ai` 配置时优先使用 0.3 的 `ctx.config.resolveConfigByPackage`（可挥发字段自动解包），旧宿主继续回退到 loader 配置。
+- **DeepSeek 账号转写**：改用 0.3 公开的 `deepseekAccount.resolveRequestCredential()` 获取完整请求头（含账号令牌与客户端身份）；请求因 401 被拒时调用凭证的 `reject()`，账号退出登录时中止进行中的识别请求。旧宿主仍兼容 `resolveToken()`。
+- **翻译请求对齐**：发往 DSH `llm` 的一次性用户消息不再携带旧的 `source` 字段，匹配 0.3 的 `RequestUserInput` 结构。
+- **主题适配**：主面板与设置页通过 Slot 标准 `useTheme` prop 读取 DSH 的 `active.colorScheme`；Podwave 自有的浅色/深色/跟随系统外观模式仍保留，跟随系统时优先跟随 DSH。
+- **兼容范围**：`engines.dsh` 更新为 `^0.3.0-rc.4`；仍使用 DSH 0.2.x 的用户可继续使用 `0.18.0`。
+- **测试**：新增 `test/dsh-03-compat.test.mjs`，覆盖路由 `auth: 'required'`、跨包配置读取、账号凭证请求头/401 拒绝/退出登录中止等 0.3 回归点。
+
 ## 0.18.0 — 2026-12-08
 
 批量听写与翻译可并行，听写严格使用所选语音通道。

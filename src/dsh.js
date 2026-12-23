@@ -180,6 +180,16 @@ function originOf(urlStr, fallback = 'https://api.deepseek.com') {
   }
 }
 
+function findSyncedConfig(ctx, pkgName) {
+  try {
+    const config = ctx?.get?.('config') || ctx?.config
+    if (typeof config?.resolveConfigByPackage !== 'function') return null
+    return config.resolveConfigByPackage(pkgName) || null
+  } catch {
+    return null
+  }
+}
+
 function findLoaderConfig(ctx, { id, pkgName }) {
   try {
     const loader = ctx?.get?.('loader')
@@ -195,6 +205,12 @@ function findLoaderConfig(ctx, { id, pkgName }) {
     /* ignore */
   }
   return null
+}
+
+// DSH 0.3 起跨插件读配置走 ctx.config.resolveConfigByPackage；旧版仍返回
+// loader 里的 effectiveConfig。两者的可挥发字段都是 { get() }，readVolatile 一并处理。
+function findPackageConfig(ctx, { id, pkgName }) {
+  return findSyncedConfig(ctx, pkgName) || findLoaderConfig(ctx, { id, pkgName })
 }
 
 async function isCredentialConfigured(ctx, ref) {
@@ -274,12 +290,23 @@ export async function refreshDshAsrChannels() {
   // 1. DSH 已登录 DeepSeek 账号
   try {
     const account = ctx.get('deepseekAccount')
-    if (account && typeof account.resolveToken === 'function') {
-      const acctCfg = findLoaderConfig(ctx, { id: 'llm-deepseek-account', pkgName: '@deepseek-ai/dsh-llm-deepseek-account' })
+    if (account) {
+      const acctCfg = findPackageConfig(ctx, { id: 'llm-deepseek-account', pkgName: '@deepseek-ai/dsh-llm-deepseek-account' })
       const baseOrigin = originOf(readVolatile(acctCfg?.baseURL), 'https://api.deepseek.com')
       const endpoint = `${baseOrigin}/v1/tools/asr`
-      const token = await account.resolveToken(endpoint).catch(() => undefined)
-      if (token) {
+      let available = false
+      if (typeof account.resolveRequestCredential === 'function') {
+        // DSH 0.3：公开凭证入口，返回可直接随请求发送的 headers（含账号令牌与客户端身份）。
+        try {
+          const credential = await account.resolveRequestCredential(endpoint)
+          available = Boolean(credential?.headers)
+        } catch {
+          available = false
+        }
+      } else if (typeof account.resolveToken === 'function') {
+        available = Boolean(await account.resolveToken(endpoint).catch(() => undefined))
+      }
+      if (available) {
         channels.push({
           id: 'dsh-deepseek-account',
           kind: 'dsh-deepseek-account',
@@ -296,7 +323,7 @@ export async function refreshDshAsrChannels() {
 
   // 2. DSH「模型」页配置的 DeepSeek Key
   try {
-    const dsCfg = findLoaderConfig(ctx, { id: 'llm-deepseek', pkgName: '@deepseek-ai/dsh-llm-deepseek-api-key' })
+    const dsCfg = findPackageConfig(ctx, { id: 'llm-deepseek', pkgName: '@deepseek-ai/dsh-llm-deepseek-api-key' })
     const ref = String(readVolatile(dsCfg?.apiKeyEnv) || 'DEEPSEEK_API_KEY').trim()
     const baseOrigin = originOf(readVolatile(dsCfg?.baseURL), 'https://api.deepseek.com')
     if (await isCredentialConfigured(ctx, ref)) {
@@ -341,7 +368,7 @@ export async function refreshDshAsrChannels() {
   try {
     const llm = ctx.get('llm')
     const configurable = typeof llm?.listConfigurableProviders === 'function' ? llm.listConfigurableProviders() || [] : []
-    const piAiCfg = findLoaderConfig(ctx, { id: 'llm-pi-ai', pkgName: '@deepseek-ai/dsh-llm-pi-ai' })
+    const piAiCfg = findPackageConfig(ctx, { id: 'llm-pi-ai', pkgName: '@deepseek-ai/dsh-llm-pi-ai' })
     const rawProfiles = readVolatile(piAiCfg?.providers)
 
     for (const entry of configurable) {
@@ -535,13 +562,30 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
   let headers = {}
   let accountToken = ''
   let accountSvc = null
+  let accountReject = null
+  let accountRevoked = null
   if (channel.kind === 'dsh-deepseek-account') {
     accountSvc = ctx.get('deepseekAccount')
-    accountToken = String((await accountSvc?.resolveToken?.(channel.url)) || '')
-    if (!accountToken) {
-      throw Object.assign(new Error('DSH 中的 DeepSeek 账号未登录或已过期，请先登录'), { status: 401 })
+    if (typeof accountSvc?.resolveRequestCredential === 'function') {
+      // DSH 0.3：令牌不再裸传；使用账号服务给出的请求头，并在账号退出时中止请求。
+      const credential = await accountSvc.resolveRequestCredential(channel.url).catch(() => undefined)
+      if (!credential?.headers) {
+        throw Object.assign(new Error('DSH 中的 DeepSeek 账号未登录或已过期，请先登录'), { status: 401 })
+      }
+      headers = { ...credential.headers }
+      if (typeof credential.reject === 'function') accountReject = () => credential.reject()
+      if (credential.revoked?.addEventListener) accountRevoked = credential.revoked
+    } else {
+      // 兼容尚未升级到 DSH 0.3 的旧宿主。
+      accountToken = String((await accountSvc?.resolveToken?.(channel.url)) || '')
+      if (!accountToken) {
+        throw Object.assign(new Error('DSH 中的 DeepSeek 账号未登录或已过期，请先登录'), { status: 401 })
+      }
+      headers = { 'x-dsh-auth-token': accountToken }
+      accountReject = async () => {
+        await accountSvc?.rejectToken?.(accountToken)
+      }
     }
-    headers = { 'x-dsh-auth-token': accountToken }
   } else if (channel.kind === 'dsh-deepseek-key' || channel.kind === 'dsh-openai') {
     const key = await resolveCredentialValue(ctx, channel.apiKeyEnv)
     if (!key) {
@@ -564,7 +608,15 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
     const onAbort = () => controller.abort()
+    const onRevoked = () => controller.abort()
     if (signal) signal.addEventListener('abort', onAbort, { once: true })
+    if (accountRevoked) {
+      if (accountRevoked.aborted) {
+        clearTimeout(timer)
+        throw Object.assign(new Error('DSH DeepSeek 账号已退出登录，请重新登录后再转写'), { status: 401 })
+      }
+      accountRevoked.addEventListener('abort', onRevoked, { once: true })
+    }
     try {
       const response = await fetch(channel.url, {
         method: 'POST',
@@ -581,8 +633,8 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
       }
       if (!response.ok) {
         retryDelay = backoffDelayMs(attempt, response.status, response.headers?.get?.('retry-after'))
-        if (response.status === 401 && channel.kind === 'dsh-deepseek-account' && accountToken) {
-          await accountSvc?.rejectToken?.(accountToken).catch(() => {})
+        if (response.status === 401 && channel.kind === 'dsh-deepseek-account' && accountReject) {
+          await accountReject().catch(() => {})
         }
         const error = Object.assign(new Error(describeFailure(response.status, payload, channel.kind)), { status: response.status })
         if (response.status !== 429 && response.status < 500) throw error
@@ -595,6 +647,9 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
       }
     } catch (error) {
       if (error?.name === 'AbortError') {
+        if (accountRevoked?.aborted) {
+          throw Object.assign(new Error('DSH DeepSeek 账号已退出登录，请重新登录后再转写'), { status: 401 })
+        }
         if (signal?.aborted) throw new Error('用户取消了转写')
         lastError = Object.assign(new Error('语音识别超时，稍后会自动重试'), { status: 504 })
       } else if (error?.status && error.status !== 429 && error.status < 500) {
@@ -605,6 +660,7 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
     } finally {
       clearTimeout(timer)
       if (signal) signal.removeEventListener('abort', onAbort)
+      if (accountRevoked) accountRevoked.removeEventListener('abort', onRevoked)
     }
     if (signal?.aborted) throw new Error('用户取消了转写')
     if (attempt < MAX_ATTEMPTS) await sleep(retryDelay, signal)

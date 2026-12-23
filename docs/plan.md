@@ -13,7 +13,7 @@
 | 数据层 | `~/.podwave/` | `state.json`（文件夹/进度/播放设置）、`models.json`、`translate.json`、`ui.json`、`transcripts/<id>.json`、`covers/`、`imports/`、`models/`、`runtime/` |
 | 服务层 | `src/host.js` + `library/state/transcribe/translate/models` | `/podwave/api/*`：媒体库扫描、音频 Range 流、进度、转写队列、翻译任务、历史、设置 |
 | 展示层 | `client/src/` | 侧栏主页面（列表/详情/播放器/字幕面板/对话框）、设置页（settings.section） |
-| 宿主集成 | `cordis.patch.yml` + `plugin.jsx` | `webServer.register`、slots：`main` / `sidebar.panellist` / `settings.section`；鉴权走 `connection.requestRejection` |
+| 宿主集成 | `cordis.patch.yml` + `plugin.jsx` | `webServer.register`（`auth: 'required'`，旧 DSH 回退 `requestRejection`）、slots：`main` / `sidebar.panellist` / `settings.section`；主题用标准 `useTheme` prop |
 
 三个核心对象（这也是"说不清"的来源——它们混在一起）：
 
