@@ -22,6 +22,8 @@ export const API_MAX_SECONDS = 100
 export const API_MAX_BYTES = 8 * 1024 * 1024
 const REQUEST_TIMEOUT_MS = 180000
 const MAX_ATTEMPTS = 4
+// 整集任务和实时字幕各自保留选中的线路；端点和凭证引用不进入对外返回的通道信息。
+const taskChannels = new WeakMap()
 
 const SENTENCE_END = /[。！？!?…]/
 const CLAUSE_END = /[，,；;、]/
@@ -80,7 +82,7 @@ export function asrApiConfig() {
     : asrChannel === 'custom-api'
       ? '所选自定义语音识别通道没有配置 API key，不会切换到其他通道。'
       : `所选语音识别通道「${asrChannel}」不可用，请检查通道和凭证；不会切换到其他通道。`
-  return {
+  const config = {
     base,
     url: `${base}${API_ASR_PATH}`,
     key,
@@ -93,6 +95,8 @@ export function asrApiConfig() {
       : null,
     channels,
   }
+  if (active) taskChannels.set(config, { ...active })
+  return config
 }
 
 function describeFailure(status, payload) {
@@ -137,16 +141,17 @@ function backoffDelayMs(attempt, status, retryAfterHeader) {
  * 把一段音频发给 DeepSeek ASR。
  * @returns {Promise<{text: string, durationMs: number}>}
  */
-export async function transcribeChunk(file, config = asrApiConfig(), { signal } = {}) {
-  if (!config.activeChannel) {
-    await ensureDshAsrReady()
-    const fresh = asrApiConfig()
-    // 请求等待通道发现时，不允许 UI 改动把它转发到另一条线路。
-    if (fresh.asrChannel === config.asrChannel && fresh.error === null && config.asrChannel !== 'auto') config = fresh
+export async function transcribeChunk(file, config, { signal } = {}) {
+  if (!config) {
+    config = asrApiConfig()
+    const pref = config.asrChannel
+    if (!config.activeChannel && pref !== 'auto') {
+      await ensureDshAsrReady()
+      const fresh = asrApiConfig()
+      if (fresh.asrChannel === pref) config = fresh
+    }
   }
-  const active = config.activeChannel
-    ? resolveActiveAsrChannel(config.activeChannel.id, { base: config.base, key: config.key })
-    : null
+  const active = taskChannels.get(config)
   if (!active) {
     throw Object.assign(new Error(config.error || '所选语音识别通道已不可用，不会切换到其他通道。'), { status: 400 })
   }
@@ -170,9 +175,10 @@ export async function transcribeChunk(file, config = asrApiConfig(), { signal } 
     const onAbort = () => controller.abort()
     if (signal) signal.addEventListener('abort', onAbort, { once: true })
     try {
-      const response = await fetch(config.url, {
+      const response = await fetch(active.url, {
         method: 'POST',
-        headers: { authorization: `Bearer ${config.key}` },
+        headers: { authorization: `Bearer ${active.key}` },
+        redirect: 'error',
         body: form,
         signal: controller.signal,
       })

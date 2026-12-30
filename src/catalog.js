@@ -206,7 +206,7 @@ export const FFMPEG_BINARY = {
   id: 'ffmpeg',
   label: 'ffmpeg / ffprobe',
   kind: 'tool',
-  dir: '../runtime/ffmpeg-download',
+  dir: 'ffmpeg-download',
   note: '切块、时长探测与说话人分离需要；Windows / Linux 可自动下载，macOS 优先用 Homebrew。',
   assets: {
     'win32-x64': {

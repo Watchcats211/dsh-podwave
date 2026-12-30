@@ -578,11 +578,11 @@ export default function SettingsPage() {
     }
   }
 
-  const changeModelsDir = async (dir, move = true) => {
+  const changeModelsDir = async (dir, move = true, shortcut = false) => {
     setMoving(true)
     setError('')
     try {
-      const data = await sendJSON(`${API}/models/dir`, 'POST', { dir, move })
+      const data = await sendJSON(`${API}/models/dir`, 'POST', { dir, move, shortcut, expectedDir: storage?.dir })
       setStorage(data.storage || null)
       setModels(data.models || [])
       setDirDraft(data.storage?.dir || '')
@@ -599,7 +599,7 @@ export default function SettingsPage() {
     setSaving(`model:${name}`)
     setError('')
     try {
-      const data = await sendJSON(`${API}/models/remove`, 'POST', { name })
+      const data = await sendJSON(`${API}/models/remove`, 'POST', { name, expectedDir: storage?.dir })
       setStorage(data || null)
       setModels(data.models || [])
       flash(`已删除 ${name}`)
@@ -1338,7 +1338,7 @@ export default function SettingsPage() {
                         打开模型文件夹
                       </button>
                       {storage.projectDir && storage.dir !== storage.projectDir ? (
-                        <button type="button" className="settings-btn ghost" disabled={moving} onClick={() => changeModelsDir(storage.projectDir, true)}>
+                        <button type="button" className="settings-btn ghost" disabled={moving} onClick={() => changeModelsDir(storage.projectDir, true, true)}>
                           {projectButtonLabel(storage)}
                         </button>
                       ) : null}

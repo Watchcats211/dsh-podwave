@@ -104,8 +104,8 @@ function createHostHarness(llmState) {
             stream: async function* ({ messages, signal }) {
               llmState.active += 1
               llmState.maxActive = Math.max(llmState.maxActive, llmState.active)
-              if (llmState.onEnter) llmState.onEnter()
               try {
+                await llmState.onEnter?.()
                 await new Promise((resolve, reject) => {
                   const timer = setTimeout(resolve, llmState.delayMs ?? 70)
                   if (signal) {
@@ -404,7 +404,7 @@ test('parallel cloud ASR, parallel translation, pipeline decoupling, cancellatio
 
     // 5. ASR 与翻译解耦 + 混合批次并行 + 单集 ASR 取消不影响同批其它集
     if (!onWindows) {
-      // 5a. transcribe.concurrency=1，但翻译慢（160ms）：第 1 集 ASR 完进入翻译时，第 2 集应立刻开始 ASR！
+      // 5a. 让第 1 集的翻译等到第 2 集发出 ASR 请求，不假设 ffmpeg 子进程在 160ms 内启动。
       await fetch(`${base}/podwave/api/transcribe/settings`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
@@ -412,15 +412,30 @@ test('parallel cloud ASR, parallel translation, pipeline decoupling, cancellatio
       })
       updateSection('translate', { autoAfterTranscribe: true })
       asrDelayMs = 40
-      llmState.delayMs = 160
+      llmState.delayMs = 0
+      let releaseTranslation
+      const secondRequest = new Promise(resolve => { releaseTranslation = resolve })
+      llmState.onEnter = () => secondRequest
+      let asrRequests = 0
       let asrOverlapWithTranslate = false
       onAsrStart = () => {
-        if (llmState.active > 0) asrOverlapWithTranslate = true
+        if (++asrRequests !== 2) return
+        asrOverlapWithTranslate = llmState.active === 1 && asrActive === 1
+        releaseTranslation()
       }
-      await enqueueBatch([ep5, ep6], { force: true, translate: true, target: 'zh' })
-      await waitJobsSettled(base, [ep5.id, ep6.id], 'transcribe')
-      onAsrStart = null
-      assert.equal(asrOverlapWithTranslate, true, '第 1 集释放 ASR 槽位进入翻译时，第 2 集应立刻开始 ASR')
+      try {
+        await enqueueBatch([ep5, ep6], { force: true, translate: true, target: 'zh' })
+        const pipeline = await waitJobsSettled(base, [ep5.id, ep6.id], 'transcribe')
+        assert.equal(asrOverlapWithTranslate, true, '第 1 集释放 ASR 槽位进入翻译时，第 2 集应立刻开始 ASR')
+        for (const ep of [ep5, ep6]) {
+          assert.equal(pipeline.find(j => j.episodeId === ep.id && j.type === 'transcribe')?.status, 'done')
+          assert.equal((await readTranscript(ep.id)).lines[0].translations?.zh, '译文1')
+        }
+      } finally {
+        releaseTranslation() // 超时或断言失败也不能挂住模拟翻译。
+        onAsrStart = null
+        llmState.onEnter = null
+      }
 
       // 5b. 混合批次：一集补听写，另一集直接补翻。
       await fetch(`${base}/podwave/api/transcribe/settings`, {

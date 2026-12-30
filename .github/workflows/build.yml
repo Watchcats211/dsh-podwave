@@ -4,8 +4,34 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
+  dsh-compat:
+    strategy:
+      fail-fast: false
+      matrix:
+        dsh: ['0.3.0-rc.4', latest, alpha]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: 用官方 DSH 检查发行包组合和宿主接口
+        run: |
+          host="$RUNNER_TEMP/dsh"
+          npm install --prefix "$host" --no-save --ignore-scripts "@deepseek-ai/dsh@${{ matrix.dsh }}" typescript@5.9.3 @types/node@24
+          export PATH="$host/node_modules/.bin:$PATH"
+          npm run test:dsh
+          cp test/ci/dsh-contracts.mts "$host/"
+          # 最低支持版同时包含两个包；仍要单独检查旧 profile 用到的账号接口。
+          if [ "${{ matrix.dsh }}" = '0.3.0-rc.4' ]; then cp test/ci/dsh-account.mts "$host/"; fi
+          cp test/ci/dsh-auth.mts "$host/"
+          tsc --noEmit --strict --skipLibCheck --target es2022 --module nodenext "$host"/*.mts
+
   test:
     strategy:
       fail-fast: false

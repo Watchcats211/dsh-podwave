@@ -92,6 +92,48 @@ function hasModels(dir) {
   }
 }
 
+const catalogByDir = new Map(Object.values(CATALOG).map(item => [item.dir, item]))
+const weightFile = /\.(gguf|onnx|safetensors)$/i
+
+// 名字只能说明用途，不能证明目录归属。未下完的模型只认专用标记或目录清单里的权重断点。
+function modelEvidence(dir, name) {
+  try {
+    if (!fs.lstatSync(dir).isDirectory()) return false
+    const files = fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)
+    if (files.some(file => weightFile.test(file))) return true
+    const artifact = catalogByDir.get(name)
+    if (!artifact) return false
+    if (files.includes(`.podwave-download-${artifact.id}`)) return true
+    const { source } = artifact
+    const known = source.include || source.files || [source.file]
+    return known.some(file => file && weightFile.test(file) && files.includes(`${file}.part`))
+      || source.assets?.some(({ file }) => files.includes(file) || files.includes(`${file}.part`))
+      || (artifact.engine === 'moss' && files.some(file => /^model(?:-\d+-of-\d+)?\.safetensors\.part$/.test(file)))
+  } catch {
+    return false
+  }
+}
+
+// 工作区的 models/ 也可能是别的项目的源码目录。无法确认的目录不能拿来安装或迁移。
+function workspaceModelsState(dir) {
+  try {
+    if (!fs.statSync(path.dirname(dir)).isDirectory()) return 'occupied'
+    const root = fs.lstatSync(dir, { throwIfNoEntry: false })
+    if (!root) return 'empty'
+    if (!root.isDirectory()) return 'occupied'
+    const entries = fs.readdirSync(dir, { withFileTypes: true })
+      .filter(entry => !(entry.isFile() && ['.DS_Store', 'Thumbs.db', 'desktop.ini', '.gitkeep'].includes(entry.name)))
+    if (!entries.length) return 'empty'
+    const config = loadModelConfig()
+    const known = entries.every(entry => entry.isDirectory()
+      && (catalogByDir.has(entry.name) || localModelMeta(entry.name) || entry.name === config.asrModel || entry.name === config.translateModel)
+      && modelEvidence(path.join(dir, entry.name), entry.name))
+    return known ? 'installed' : 'occupied'
+  } catch {
+    return 'occupied'
+  }
+}
+
 // 发布版（npm 安装）没有源码工作树，认不出「项目文件夹」，
 // 所以由 host 每次请求前把「当前工作区」灌进来，模型就落在 <工作区>/models。
 // 这里只存提示值，models.js 本身不依赖 DSH 的任何 service。
@@ -167,18 +209,44 @@ export function modelsDirCandidates(start) {
   return list
 }
 
+function workspaceConflict(dir) {
+  return modelsDirCandidates().some(candidate => candidate.kind === 'workspace' && !path.relative(candidate.dir, dir))
+    && workspaceModelsState(dir) === 'occupied'
+}
+
+function assertAvailable(dir) {
+  if (workspaceConflict(dir)) throw new Error('工作区模型目录不可用或包含其他项目文件，请选择独立目录')
+}
+
+// 只给 Podwave 新建的模型子目录写标记，配置文件先于权重下载时也能断点续传。
+export function prepareModelDownload(root, artifact) {
+  if (!artifact.id || catalogByDir.get(artifact.dir)?.id !== artifact.id) return
+  assertAvailable(root)
+  const dir = path.join(root, artifact.dir)
+  const existing = fs.lstatSync(dir, { throwIfNoEntry: false })
+  if (existing && !existing.isDirectory()) throw new Error('模型下载目标不是独立目录')
+  if (existing) return
+  fs.mkdirSync(root, { recursive: true })
+  fs.mkdirSync(dir)
+  fs.writeFileSync(path.join(dir, `.podwave-download-${artifact.id}`), '', { flag: 'wx' })
+}
+
 // 默认下载位置：
 // 1. 候选目录里已经有模型 → 用它（装了就用，不来回横跳）
 // 2. 都没有、但老位置（~/.podwave/models）有模型 → 沿用，不搬家（避免升级后突然要重下 5 GB）
-// 3. 全新安装 → 候选第一名（项目文件夹）；连候选都没有才回落老位置
+// 3. 全新安装 → 仅在首选目录或数据目录安装，不往其他工作区里写。
 export function defaultModelsDir(start) {
   const candidates = modelsDirCandidates(start)
+  let preferred = candidates[0]?.dir
   for (const candidate of candidates) {
-    if (hasModels(candidate.dir)) return candidate.dir
+    if (candidate.kind === 'workspace') {
+      const state = workspaceModelsState(candidate.dir)
+      if (state === 'installed') return candidate.dir
+      if (state === 'occupied' && candidate === candidates[0]) preferred = ''
+    } else if (hasModels(candidate.dir)) return candidate.dir
   }
   if (hasModels(LEGACY_MODELS_DIR)) return LEGACY_MODELS_DIR
-  if (candidates.length) return candidates[0].dir
-  return LEGACY_MODELS_DIR
+  return preferred || LEGACY_MODELS_DIR
 }
 
 // 把 ~ / ~/x / %VAR% 解析成绝对路径；空串返回 ''。只接受绝对路径或 ~ 开头。
@@ -204,14 +272,14 @@ export function saveModelConfig(patch) {
 }
 
 // 当前生效的模型根目录（用户改过就用用户的，否则用默认）。
-export function modelsDir() {
+export function modelsDir(start) {
   try {
     const custom = expandPath(loadModelConfig()?.dir)
     if (custom) return custom
   } catch {
     /* 配置里写了非法路径时退回默认，不能让整个插件起不来 */
   }
-  return defaultModelsDir()
+  return defaultModelsDir(start)
 }
 
 export function modelDir(name) {
@@ -219,17 +287,13 @@ export function modelDir(name) {
 }
 
 export function modelReady(name) {
+  return hasWeights(modelDir(name))
+}
+
+function hasWeights(dir) {
   try {
-    const dir = modelDir(name)
-    if (!fs.existsSync(dir)) return false
-    if (fs.existsSync(path.join(dir, 'model.safetensors'))) return true
-    if (fs.existsSync(path.join(dir, 'model.int8.onnx'))) return true
-    // 说话人分离模型（pyannote + 3D-Speaker）就是裸 onnx 文件，
-    // 只认 safetensors/int8/gguf 会让它永远显示「未就绪」。
-    // 分片权重（MOSS 是 model-00000-of-00001.safetensors）和裸 onnx 都要认。
-    return fs
-      .readdirSync(dir)
-      .some((file) => file.endsWith('.gguf') || file.endsWith('.onnx') || file.endsWith('.safetensors'))
+    // 包括分片权重和说话人分离的裸 onnx，但不包括同名目录或链接。
+    return fs.readdirSync(dir, { withFileTypes: true }).some(file => file.isFile() && weightFile.test(file.name))
   } catch {
     return false
   }
@@ -273,14 +337,6 @@ const LOCAL_MODEL_PATTERNS = [
   { re: /^moss-transcribe/i, kind: 'asr', label: (name) => `MOSS ${name}` },
 ]
 
-function artifactMeta() {
-  const map = new Map()
-  for (const artifact of Object.values(CATALOG)) {
-    if (artifact?.dir && !artifact.dir.includes('..')) map.set(artifact.dir, { kind: artifact.kind, label: artifact.label })
-  }
-  return map
-}
-
 /** 按目录名认本地模型（catalog 里没有自己转的模型时用它），返回 { kind, label } 或 null。 */
 export function localModelMeta(name) {
   for (const pattern of LOCAL_MODEL_PATTERNS) {
@@ -291,28 +347,28 @@ export function localModelMeta(name) {
 
 const KIND_LABELS = { asr: '转写', translate: '翻译', diarization: '说话人分离' }
 
-export function listModels() {
-  const root = modelsDir()
+export function listModels(root = modelsDir()) {
+  if (workspaceConflict(root)) return []
   let names = []
   try {
     names = fs
       .readdirSync(root, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
+      .filter((entry) => entry.isDirectory() && modelEvidence(path.join(root, entry.name), entry.name))
       .map((entry) => entry.name)
   } catch {
     names = []
   }
   const config = loadModelConfig()
-  const meta = artifactMeta()
   return names
     .map((name) => {
-      const info = meta.get(name) || localModelMeta(name)
+      const info = catalogByDir.get(name) || localModelMeta(name)
       const kind = info?.kind || ''
       const inUse = name === config.asrModel || name === config.translateModel || kind === 'diarization'
+      const dir = path.join(root, name)
       return {
         name,
-        ready: modelReady(name),
-        bytes: dirBytes(modelDir(name)),
+        ready: hasWeights(dir),
+        bytes: dirBytes(dir),
         kind,
         kindLabel: KIND_LABELS[kind] || '其它',
         label: info?.label || name,
@@ -323,21 +379,23 @@ export function listModels() {
 }
 
 export function modelsSummary(start) {
-  const items = listModels()
+  const dir = modelsDir(start)
+  const items = listModels(dir)
   const totalBytes = items.reduce((sum, item) => sum + item.bytes, 0)
   const fallback = defaultModelsDir(start)
   // 「项目文件夹」候选：开发/file: 安装是插件仓库，发布版是当前工作区。
   // 设置页拿第一个当一键入口，第二个用来提示「发布版会落在工作区」。
   const candidates = modelsDirCandidates(start)
-  const project = candidates[0]?.dir || ''
-  const workspace = candidates.find((candidate) => candidate.kind === 'workspace')?.dir || workspaceModelsDir()
-  const dir = modelsDir()
+  const first = candidates[0]
+  const workspace = workspaceModelsDir()
+  const available = workspace && workspaceModelsState(workspace) !== 'occupied' ? workspace : ''
+  const project = first?.kind === 'workspace' ? available : first?.dir || ''
   return {
     dir,
     defaultDir: fallback,
     projectDir: project,
-    projectKind: candidates[0]?.kind || '',
-    workspaceDir: workspace,
+    projectKind: project ? first.kind : '',
+    workspaceDir: available,
     legacyDir: LEGACY_MODELS_DIR,
     custom: dir !== fallback,
     totalBytes,
@@ -345,14 +403,24 @@ export function modelsSummary(start) {
   }
 }
 
-export function removeModel(name) {
+function confirmedRoot(expectedDir) {
+  const current = modelsDir()
+  if (expectedDir != null && expectedDir !== current) throw new Error('模型目录已变化，请刷新后重试')
+  return current
+}
+
+export function removeModel(name, expectedDir) {
   const target = String(name || '').trim()
   if (!target) throw new Error('缺少模型名')
   if (target.includes('/') || target.includes('\\') || target === '.' || target === '..') throw new Error('模型名不合法')
-  const item = listModels().find((model) => model.name === target)
+  const root = confirmedRoot(expectedDir)
+  const item = listModels(root).find((model) => model.name === target)
   if (!item) throw new Error(`没有找到模型目录：${target}`)
   if (item.inUse) throw new Error(`${item.label} 正在使用中，先在设置里换掉再删除`)
-  fs.rmSync(modelDir(target), { recursive: true, force: true })
+  const dir = path.join(root, target)
+  assertAvailable(root)
+  if (!modelEvidence(dir, target)) throw new Error('模型目录已变化，请刷新后重试')
+  fs.rmSync(dir, { recursive: true, force: true })
   return modelsSummary()
 }
 
@@ -394,16 +462,19 @@ function moveOne(from, to, onBytes) {
 }
 
 // 改模型目录。move=true 时把已有模型搬过去（同卷 rename 秒完成，跨卷复制）。
-export function setModelsDir(input, { move = true } = {}) {
+export function setModelsDir(input, { move = true, expectedDir, shortcut = false } = {}) {
   const raw = String(input || '').trim()
-  const next = raw ? expandPath(raw) : defaultModelsDir()
-  const current = modelsDir()
+  const next = raw ? path.resolve(expandPath(raw)) : defaultModelsDir()
+  const current = confirmedRoot(expectedDir)
+  if (shortcut && next !== modelsDirCandidates()[0]?.dir) throw new Error('工作区已变化，请刷新后重试')
+  assertAvailable(next)
   if (next === current) return { ...modelsSummary(), moved: [], skipped: [] }
 
   if (next.startsWith(current + path.sep) || current.startsWith(next + path.sep)) {
     throw new Error('新目录不能是当前模型目录的子目录，也不能反过来包含它')
   }
 
+  if (move) assertAvailable(current)
   fs.mkdirSync(next, { recursive: true })
   try {
     fs.accessSync(next, fs.constants.W_OK)
@@ -414,22 +485,16 @@ export function setModelsDir(input, { move = true } = {}) {
   const moved = []
   const skipped = []
   moveState = { running: Boolean(move), doneBytes: 0, totalBytes: 0, current: '' }
-  if (move) {
-    let entries = []
+  if (move && fs.existsSync(current)) {
     try {
-      const root = modelsDir()
-      const total = dirBytes(root)
-      moveState.totalBytes = total
-      entries = fs
-        .readdirSync(root, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => entry.name)
+      const entries = listModels(current)
+      moveState.totalBytes = entries.reduce((sum, item) => sum + item.bytes, 0)
       let done = 0
-      for (const name of entries) {
+      for (const { name } of entries) {
         moveState.current = name
-        const from = path.join(root, name)
+        const from = path.join(current, name)
         const to = path.join(next, name)
-        if (fs.existsSync(to)) {
+        if (!modelEvidence(from, name) || fs.lstatSync(to, { throwIfNoEntry: false })) {
           skipped.push(name)
           done += dirBytes(from)
           moveState.doneBytes = done
@@ -444,7 +509,7 @@ export function setModelsDir(input, { move = true } = {}) {
       }
       // 原目录空了就删掉，避免留下空壳
       try {
-        if (!fs.readdirSync(root).length) fs.rmdirSync(root)
+        if (moved.length && !fs.readdirSync(current).length) fs.rmdirSync(current)
       } catch {
         /* ignore */
       }

@@ -1,6 +1,6 @@
 {
   "name": "dsh-podwave",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "description": "DeepSeek Harness 插件：本地优先的播客播放器 + 转写 + 双语字幕 + 字幕翻译。",
   "type": "module",
   "main": "./src/host.js",
@@ -25,7 +25,7 @@
   },
   "engines": {
     "node": ">=20",
-    "dsh": "^0.3.0-rc.4"
+    "dsh": ">=0.3.0-rc.4 <1.0.0-0"
   },
   "keywords": [
     "dsh",
@@ -46,14 +46,16 @@
   "scripts": {
     "build": "node build.mjs",
     "prepack": "npm run build",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:dsh": "node test/ci/dsh-compat.mjs"
   },
   "dependencies": {
     "music-metadata": "^10.6.0"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
-    "postcss": "^8.5.0"
+    "postcss": "^8.5.0",
+    "semver": "^7.8.6"
   },
   "files": [
     "src",

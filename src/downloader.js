@@ -272,7 +272,12 @@ function sourceProbeUrl(source, artifact) {
   return null
 }
 
-export async function downloadArtifact(artifact, { sourceId = 'auto', onProgress, signal } = {}) {
+export async function downloadArtifact(artifact, { sourceId = 'auto', onProgress, signal, baseDir } = {}) {
+  // 运行时和模型不一定在同一卷，禁止借用模型路径的上级目录。
+  if (!isSafeArchivePath(artifact.dir)) throw new Error('无效的下载目录')
+  const { modelsDir, prepareModelDownload } = await import('./models.js')
+  const root = baseDir ?? modelsDir()
+  const destDir = path.join(root, artifact.dir)
   const { sourcesFor } = await import('./catalog.js')
   const sources = sourcesFor(artifact.source)
   if (!sources.length) throw new Error('该资源没有配置下载来源')
@@ -282,12 +287,12 @@ export async function downloadArtifact(artifact, { sourceId = 'auto', onProgress
   } else {
     source = await pickSource(sources, (item) => sourceProbeUrl(item, artifact))
   }
-  const { modelsDir } = await import('./models.js')
-  const destDir = path.join(modelsDir(), artifact.dir)
+  prepareModelDownload(root, artifact)
   const result = { source: source.id, sourceLabel: source.label, files: [], bytes: 0 }
 
   if (artifact.source.type === 'github-assets') {
     for (const asset of artifact.source.assets) {
+      if (!isSafeArchivePath(asset.file)) throw new Error('无效的下载文件名')
       const url = source.id === 'cn' ? `https://gh-proxy.com/${asset.url}` : asset.url
       const dest = path.join(destDir, asset.file)
       const before = result.bytes
@@ -337,6 +342,7 @@ export async function downloadArtifact(artifact, { sourceId = 'auto', onProgress
   const total = files.reduce((sum, file) => sum + file.size, 0)
   let done = 0
   for (const file of files) {
+    if (!isSafeArchivePath(file.path)) throw new Error('无效的下载文件名')
     const encoded = file.path.split('/').map(encodeURIComponent).join('/')
     const url =
       source.id === 'ms'

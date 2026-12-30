@@ -12,6 +12,9 @@ let unsubscribers = []
 let modelsCache = { ctx: null, at: 0, value: null }
 let asrSnapshot = { ctx: null, at: 0, channels: [] }
 let asrRefreshPromise = null
+let asrRefreshId = 0
+// 同一个宿主一旦提供统一授权，服务重载的空窗不再视为旧版宿主。
+const unifiedContexts = new WeakSet()
 
 function clearWatchers() {
   for (const off of unsubscribers) {
@@ -37,18 +40,20 @@ export function setDshContext(ctx) {
     const invalidate = () => {
       if (gen !== contextGeneration) return
       modelsCache.at = 0
-      asrSnapshot.at = 0
+      asrSnapshot = { ctx: dshContext, at: 0, channels: [] }
       refreshDshAsrChannels().catch(() => {})
     }
     for (const event of [
       'credentials/record-updated',
       'credentials/reference-updated',
       'deepseek-account/signed-out',
+      'deepseek-auth/sources-changed',
       'loader/volatile-update',
     ]) {
       try {
         const off = dshContext.on(event, invalidate)
         if (typeof off === 'function') unsubscribers.push(off)
+        else if (off?.dispose) unsubscribers.push(() => off.dispose())
       } catch {
         /* ignore */
       }
@@ -278,8 +283,56 @@ function defaultWhisperModel(providerId) {
   return 'whisper-1'
 }
 
-export async function refreshDshAsrChannels() {
+const deepseekChannels = [
+  { kind: 'dsh-deepseek-account', billing: 'account', label: 'DSH 已登录 DeepSeek 账号（云端识别）' },
+  { kind: 'dsh-deepseek-key', billing: 'api-key', label: 'DSH 模型页 DeepSeek Key（云端识别）' },
+]
+
+// 新版 DSH 统一管理两种凭证。始终锁定所选通道，不让 auto 改变付款方。
+function asrRequest(billing, destination) {
+  return { consumer: 'dsh-podwave', accepts: [billing], billing, destination }
+}
+
+function unifiedAuth(ctx) {
+  const auth = ctx.get('deepseekAuth')
+  if (auth) unifiedContexts.add(ctx)
+  return auth
+}
+
+async function discoverDeepseek(ctx, billing) {
+  const auth = unifiedAuth(ctx)
+  if (auth) {
+    const [candidate] = auth.candidates(asrRequest(billing, { path: '/v1/tools/asr' }))
+    if (candidate?.kind !== billing || !candidate.endpoint || candidate.unresolved || !await candidate.configured()) return null
+    // 快照里只留端点，不保留授权对象或请求头。
+    return { url: candidate.endpoint, useDeepseekAuth: true }
+  }
+  if (unifiedContexts.has(ctx)) return null
+  if (billing === 'account') {
+    const account = ctx.get('deepseekAccount')
+    if (typeof account?.resolveRequestCredential !== 'function') return null
+    const cfg = findPackageConfig(ctx, { id: 'llm-deepseek-account', pkgName: '@deepseek-ai/dsh-llm-deepseek-account' })
+    const url = `${originOf(readVolatile(cfg?.baseURL), 'https://api.deepseek.com')}/v1/tools/asr`
+    const available = (await account.resolveRequestCredential(url))?.headers
+    return available ? { url } : null
+  }
+  const cfg = findPackageConfig(ctx, { id: 'llm-deepseek', pkgName: '@deepseek-ai/dsh-llm-deepseek-api-key' })
+  const ref = String(readVolatile(cfg?.apiKeyEnv) || 'DEEPSEEK_API_KEY').trim()
+  if (!await isCredentialConfigured(ctx, ref)) return null
+  return { url: `${originOf(readVolatile(cfg?.baseURL), 'https://api.deepseek.com')}/v1/tools/asr`, apiKeyEnv: ref }
+}
+
+export function refreshDshAsrChannels() {
+  const pending = discoverAsrChannels().finally(() => {
+    if (asrRefreshPromise === pending) asrRefreshPromise = null
+  })
+  asrRefreshPromise = pending
+  return pending
+}
+
+async function discoverAsrChannels() {
   const ctx = dshContext
+  const id = ++asrRefreshId
   if (!ctx || typeof ctx.get !== 'function') {
     asrSnapshot = { ctx, at: Date.now(), channels: [] }
     return []
@@ -287,58 +340,14 @@ export async function refreshDshAsrChannels() {
 
   const channels = []
 
-  // 1. DSH 已登录 DeepSeek 账号
-  try {
-    const account = ctx.get('deepseekAccount')
-    if (account) {
-      const acctCfg = findPackageConfig(ctx, { id: 'llm-deepseek-account', pkgName: '@deepseek-ai/dsh-llm-deepseek-account' })
-      const baseOrigin = originOf(readVolatile(acctCfg?.baseURL), 'https://api.deepseek.com')
-      const endpoint = `${baseOrigin}/v1/tools/asr`
-      let available = false
-      if (typeof account.resolveRequestCredential === 'function') {
-        // DSH 0.3：公开凭证入口，返回可直接随请求发送的 headers（含账号令牌与客户端身份）。
-        try {
-          const credential = await account.resolveRequestCredential(endpoint)
-          available = Boolean(credential?.headers)
-        } catch {
-          available = false
-        }
-      } else if (typeof account.resolveToken === 'function') {
-        available = Boolean(await account.resolveToken(endpoint).catch(() => undefined))
-      }
-      if (available) {
-        channels.push({
-          id: 'dsh-deepseek-account',
-          kind: 'dsh-deepseek-account',
-          label: 'DSH 已登录 DeepSeek 账号（云端识别）',
-          url: endpoint,
-          ready: true,
-          autoEligible: true,
-        })
-      }
+  // 1–2. 已登录的 DeepSeek 账号与模型页 API Key 各自探测。
+  for (const { kind, billing, label } of deepseekChannels) {
+    try {
+      const endpoint = await discoverDeepseek(ctx, billing)
+      if (endpoint) channels.push({ id: kind, kind, label, ...endpoint, ready: true, autoEligible: true })
+    } catch {
+      // 单个来源未就绪时，其他通道仍然可用。
     }
-  } catch {
-    /* ignore */
-  }
-
-  // 2. DSH「模型」页配置的 DeepSeek Key
-  try {
-    const dsCfg = findPackageConfig(ctx, { id: 'llm-deepseek', pkgName: '@deepseek-ai/dsh-llm-deepseek-api-key' })
-    const ref = String(readVolatile(dsCfg?.apiKeyEnv) || 'DEEPSEEK_API_KEY').trim()
-    const baseOrigin = originOf(readVolatile(dsCfg?.baseURL), 'https://api.deepseek.com')
-    if (await isCredentialConfigured(ctx, ref)) {
-      channels.push({
-        id: 'dsh-deepseek-key',
-        kind: 'dsh-deepseek-key',
-        label: 'DSH 模型页 DeepSeek Key（云端识别）',
-        url: `${baseOrigin}/v1/tools/asr`,
-        apiKeyEnv: ref,
-        ready: true,
-        autoEligible: true,
-      })
-    }
-  } catch {
-    /* ignore */
   }
 
   // 3. DSH 内置语音识别（speechToText，如 SenseVoice）
@@ -410,6 +419,8 @@ export async function refreshDshAsrChannels() {
     /* ignore */
   }
 
+  // 热重载或退出登录可能在探测中途触发另一次刷新，不能把旧结果写回去。
+  if (id !== asrRefreshId || ctx !== dshContext) return getDshAsrSnapshot()
   asrSnapshot = { ctx, at: Date.now(), channels }
   return channels
 }
@@ -419,12 +430,7 @@ export async function ensureDshAsrReady({ force = false, maxAgeMs = ASR_CACHE_TT
   if (!force && asrSnapshot.ctx === dshContext && asrSnapshot.at > 0 && Date.now() - asrSnapshot.at < maxAgeMs) {
     return asrSnapshot.channels
   }
-  if (!asrRefreshPromise) {
-    asrRefreshPromise = refreshDshAsrChannels().finally(() => {
-      asrRefreshPromise = null
-    })
-  }
-  return asrRefreshPromise
+  return asrRefreshPromise || refreshDshAsrChannels()
 }
 
 export function getDshAsrSnapshot() {
@@ -538,12 +544,53 @@ function describeFailure(status, payload, kind) {
   return `语音识别失败（HTTP ${status}）`
 }
 
+// 同一 ID 可以对应不同部署、凭证引用甚至本机/云端。分块、重试都只能用任务开始时的目标。
+const routeFields = ['kind', 'providerId', 'model', 'location', 'url', 'apiKeyEnv', 'useDeepseekAuth']
+function checkAsrRoute(ctx, channel) {
+  const current = getDshAsrSnapshot().find(item => item.id === channel.id)
+  const deepseek = deepseekChannels.find(entry => entry.kind === channel.kind)
+  const auth = deepseek && unifiedAuth(ctx)
+  if (ctx !== dshContext || !current?.ready || routeFields.some(field => current[field] !== channel[field])
+    || (deepseek && (channel.useDeepseekAuth ? !auth : unifiedContexts.has(ctx)))) {
+    throw Object.assign(new Error('DSH 转写通道或授权已变更，请检查设置后重新开始转写'), { status: 401 })
+  }
+  return { deepseek, auth }
+}
+
+async function requestCredential(ctx, channel, signal) {
+  const { deepseek, auth } = checkAsrRoute(ctx, channel)
+  if (auth) {
+    const request = asrRequest(deepseek.billing, { url: channel.url })
+    const grant = await auth.authorize(request, signal)
+    if (grant?.kind !== deepseek.billing || grant.endpoint !== channel.url || !grant.headers) {
+      throw Object.assign(new Error('所选 DSH 转写通道授权不可用，请检查账号或 API Key'), { status: 401 })
+    }
+    return grant
+  }
+  if (channel.kind === 'dsh-deepseek-account') {
+    const account = ctx.get('deepseekAccount')
+    if (typeof account?.resolveRequestCredential === 'function') {
+      const grant = await account.resolveRequestCredential(channel.url).catch(() => undefined)
+      if (grant?.headers) return grant
+    }
+    throw Object.assign(new Error('DSH 中的 DeepSeek 账号未登录或已过期，请先登录'), { status: 401 })
+  }
+  if (channel.kind === 'dsh-deepseek-key' || channel.kind === 'dsh-openai') {
+    const key = await resolveCredentialValue(ctx, channel.apiKeyEnv)
+    if (!key) throw Object.assign(new Error(`DSH 凭证 ${channel.apiKeyEnv} 未配置或为空`), { status: 401 })
+    return { headers: { authorization: `Bearer ${key}` } }
+  }
+  throw new Error(`未知的 DSH 语音通道：${channel.kind}`)
+}
+
 export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
   const ctx = dshContext
   if (!ctx || !channel) throw new Error('DSH 语音通道不可用')
 
   if (signal?.aborted) throw new Error('用户取消了转写')
+  if (asrRefreshPromise) await asrRefreshPromise
   if (channel.kind === 'dsh-speech') {
+    checkAsrRoute(ctx, channel)
     const stt = ctx.get('speechToText')
     if (!stt) throw Object.assign(new Error('DSH 内置语音服务未就绪'), { status: 503 })
     const canonical = toCanonicalPcmWav(bytes)
@@ -559,46 +606,16 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
     }
   }
 
-  let headers = {}
-  let accountToken = ''
-  let accountSvc = null
-  let accountReject = null
-  let accountRevoked = null
-  if (channel.kind === 'dsh-deepseek-account') {
-    accountSvc = ctx.get('deepseekAccount')
-    if (typeof accountSvc?.resolveRequestCredential === 'function') {
-      // DSH 0.3：令牌不再裸传；使用账号服务给出的请求头，并在账号退出时中止请求。
-      const credential = await accountSvc.resolveRequestCredential(channel.url).catch(() => undefined)
-      if (!credential?.headers) {
-        throw Object.assign(new Error('DSH 中的 DeepSeek 账号未登录或已过期，请先登录'), { status: 401 })
-      }
-      headers = { ...credential.headers }
-      if (typeof credential.reject === 'function') accountReject = () => credential.reject()
-      if (credential.revoked?.addEventListener) accountRevoked = credential.revoked
-    } else {
-      // 兼容尚未升级到 DSH 0.3 的旧宿主。
-      accountToken = String((await accountSvc?.resolveToken?.(channel.url)) || '')
-      if (!accountToken) {
-        throw Object.assign(new Error('DSH 中的 DeepSeek 账号未登录或已过期，请先登录'), { status: 401 })
-      }
-      headers = { 'x-dsh-auth-token': accountToken }
-      accountReject = async () => {
-        await accountSvc?.rejectToken?.(accountToken)
-      }
-    }
-  } else if (channel.kind === 'dsh-deepseek-key' || channel.kind === 'dsh-openai') {
-    const key = await resolveCredentialValue(ctx, channel.apiKeyEnv)
-    if (!key) {
-      throw Object.assign(new Error(`DSH 凭证 ${channel.apiKeyEnv} 未配置或为空`), { status: 401 })
-    }
-    headers = { authorization: `Bearer ${key}` }
-  } else {
-    throw new Error(`未知的 DSH 语音通道：${channel.kind}`)
-  }
-
   let lastError = null
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
     if (signal?.aborted) throw new Error('用户取消了转写')
+    const grant = await requestCredential(ctx, channel, signal)
+    if (signal?.aborted) throw new Error('用户取消了转写')
+    checkAsrRoute(ctx, channel) // 授权期间也可能切到另一个部署
+    const accountRevoked = grant.revoked
+    if (accountRevoked?.aborted) {
+      throw Object.assign(new Error('DSH DeepSeek 账号已退出登录，请重新登录后再转写'), { status: 401 })
+    }
     let retryDelay = 600 * attempt
     const form = new FormData()
     form.append('file', new Blob([bytes], { type: 'audio/wav' }), 'chunk.wav')
@@ -610,17 +627,12 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
     const onAbort = () => controller.abort()
     const onRevoked = () => controller.abort()
     if (signal) signal.addEventListener('abort', onAbort, { once: true })
-    if (accountRevoked) {
-      if (accountRevoked.aborted) {
-        clearTimeout(timer)
-        throw Object.assign(new Error('DSH DeepSeek 账号已退出登录，请重新登录后再转写'), { status: 401 })
-      }
-      accountRevoked.addEventListener('abort', onRevoked, { once: true })
-    }
+    accountRevoked?.addEventListener('abort', onRevoked, { once: true })
     try {
       const response = await fetch(channel.url, {
         method: 'POST',
-        headers,
+        headers: grant.headers,
+        redirect: 'error',
         body: form,
         signal: controller.signal,
       })
@@ -633,8 +645,8 @@ export async function transcribeViaDshChannel(channel, bytes, { signal } = {}) {
       }
       if (!response.ok) {
         retryDelay = backoffDelayMs(attempt, response.status, response.headers?.get?.('retry-after'))
-        if (response.status === 401 && channel.kind === 'dsh-deepseek-account' && accountReject) {
-          await accountReject().catch(() => {})
+        if (response.status === 401 && grant.reject) {
+          try { await grant.reject() } catch { /* 仍报告上游拒绝 */ }
         }
         const error = Object.assign(new Error(describeFailure(response.status, payload, channel.kind)), { status: response.status })
         if (response.status !== 429 && response.status < 500) throw error

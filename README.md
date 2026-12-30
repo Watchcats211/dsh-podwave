@@ -4,7 +4,7 @@ DeepSeek Harness 的本地播客播放器插件：在 DSH 侧栏里播放硬盘�
 
 音频只从本地磁盘读取，不上传、不依赖订阅源。翻译默认直接用 DSH 里正在用的那个模型（不用另填 key）；转写默认走 DeepSeek API，填一次 key 就行，也可以切到本地模型（MOSS / SenseVoice），离线运行。
 
-![Podwave 0.19 单集详情：节目封面与中英双语字幕](docs/screenshot-detail.png)
+![Podwave 单集详情：节目封面与中英双语字幕](docs/screenshot-detail.png)
 
 *截图使用虚构节目和示例字幕。*
 
@@ -55,12 +55,12 @@ DeepSeek Harness 的本地播客播放器插件：在 DSH 侧栏里播放硬盘�
 
 ## 安装
 
-需要 DeepSeek Harness `^0.3.0-rc.4`（0.3.x）。仍在使用 DSH 0.2.x 的话，请继续使用 Podwave `0.18.0`。
+从 Podwave 0.20 起，支持 DSH 0.3.0-rc.4 和 0.4 系列的新旧接口。安装范围为 `>=0.3.0-rc.4 <1.0.0-0`，后续 0.x 小版本和预览版不再仅因版本号被拦截。若宿主移除必要接口，仍需更新插件。DSH 0.2.x 请继续使用 Podwave `0.18.0`。
 
-从 [Releases](https://github.com/Watchcats211/dsh-podwave/releases) 下载最新的 `dsh-podwave-*.tgz`，然后：
+建议在 DSH 插件管理中安装或更新 `dsh-podwave`。也可以从 npm 安装，或从 [Releases](https://github.com/Watchcats211/dsh-podwave/releases) 下载对应的压缩包：
 
 ```bash
-dsh plugin --profile desktop add file:/path/to/dsh-podwave-0.6.0.tgz
+dsh plugin --profile desktop add dsh-podwave@latest
 ```
 
 也可以直接从源码目录装：
@@ -69,7 +69,7 @@ dsh plugin --profile desktop add file:/path/to/dsh-podwave-0.6.0.tgz
 dsh plugin --profile desktop add file:/path/to/dsh-podwave
 ```
 
-装完刷新 DSH，侧栏出现「播客」。
+命令行安装后请确认当前配置的插件包列表已启用 `dsh-podwave`，仅添加依赖不会自动加载。按宿主提示重启或刷新 DSH，侧栏出现「Podwave」。
 
 > 国内网络如果拉不到最新版本，是因为镜像站同步有延迟（npm 官方源发布后通常几分钟内可见，npmmirror 可能要几小时）。可以把 npm registry 指回官方源再装：`npm config set registry https://registry.npmjs.org/`。
 

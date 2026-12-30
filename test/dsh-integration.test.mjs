@@ -150,8 +150,10 @@ test('dsh-deepseek-account ASR channel works without api.key and rejects token o
         if (name === 'deepseekAccount') {
           return {
             getState: async () => ({ status: 'credential-stored' }),
-            resolveToken: async () => 'acct-tok',
-            rejectToken: async (tok) => { rejected.push(tok) },
+            resolveRequestCredential: async () => ({
+              headers: { 'x-dsh-auth-token': 'acct-tok' },
+              reject: async () => { rejected.push('acct-tok') },
+            }),
           }
         }
         return undefined
@@ -299,7 +301,7 @@ test('host exposes /api/dsh/models and live captions work with zero local api.ke
       if (name === 'deepseekAccount') {
         return {
           getState: async () => ({ status: 'credential-stored' }),
-          resolveToken: async () => 'acct-tok',
+          resolveRequestCredential: async () => ({ headers: { 'x-dsh-auth-token': 'acct-tok' } }),
         }
       }
       return undefined

@@ -95,11 +95,11 @@ async function ensureUv(platform, source, onProgress) {
       await downloadArtifact(
         {
           id: 'uv',
-          dir: '../runtime/bin',
+          dir: 'bin',
           source: { type: 'github-assets', assets: [{ url: chosen, file: asset }] },
           approxBytes: 30_000_000,
         },
-        { sourceId: 'intl', onProgress, signal: current?.signal },
+        { baseDir: RUNTIME_DIR, sourceId: 'intl', onProgress, signal: current?.signal },
       )
       const archivePath = path.join(binDir, asset)
       if (fs.existsSync(archivePath)) {
@@ -171,8 +171,8 @@ export function llamaBinary(platform) {
   return null
 }
 
-export function modelState(artifact) {
-  const dir = path.join(modelsDir(), artifact.dir)
+export function modelState(artifact, root = modelsDir()) {
+  const dir = path.join(root, artifact.dir)
   if (artifact.kind === 'diarization') {
     const seg = path.join(dir, 'sherpa-onnx-pyannote-segmentation-3-0', 'model.onnx')
     const emb = path.join(dir, '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx')
@@ -470,7 +470,8 @@ export async function install({ source = 'auto', mode = 'basic' } = {}) {
   const engine = recommendEngine(platform)
   const artifacts = artifactFor(platform, engine)
   const local = mode === 'local'
-  const targets = local ? [artifacts.asr, artifacts.translate, artifacts.diarization].filter((artifact) => !modelState(artifact).ready) : []
+  const dir = modelsDir() // 检查和下载固定一个目录，不能因新会话切换工作区而拆散模型。
+  const targets = local ? [artifacts.asr, artifacts.translate, artifacts.diarization].filter((artifact) => !modelState(artifact, dir).ready) : []
   const ffAssetPending = !ffmpegPath() ? ffmpegAsset(platform) : null
   const totalBytes =
     targets.reduce((sum, artifact) => sum + (artifact.approxBytes || 0), 0) + (ffAssetPending?.bytes || 0)
@@ -498,22 +499,22 @@ export async function install({ source = 'auto', mode = 'basic' } = {}) {
       } else if (!ffAsset) {
         throw new Error('没有找到 ffmpeg：请安装 ffmpeg 或把它放进 PATH')
       } else {
-      report({ stage: '下载 ffmpeg' })
-      await downloadArtifact(
-        {
-          id: 'ffmpeg',
-          dir: '../runtime/ffmpeg-download',
-          approxBytes: ffAsset.bytes,
-          source: { type: 'github-assets', assets: [{ url: ffAsset.url, file: ffAsset.file }] },
-        },
-        { sourceId: source, signal: current.signal, onProgress: () => {} },
-      )
-      const archive = path.join(RUNTIME_DIR, 'ffmpeg-download', ffAsset.file)
-      const target = path.join(RUNTIME_DIR, 'ffmpeg')
-      await fsp.mkdir(target, { recursive: true })
-      if (fs.existsSync(archive)) await extractArchive(archive, target)
-      doneBytes += ffAsset.bytes
-      summary.push({ id: 'ffmpeg', label: 'ffmpeg / ffprobe', bytes: ffAsset.bytes })
+        report({ stage: '下载 ffmpeg' })
+        await downloadArtifact(
+          {
+            id: 'ffmpeg',
+            dir: FFMPEG_BINARY.dir,
+            approxBytes: ffAsset.bytes,
+            source: { type: 'github-assets', assets: [{ url: ffAsset.url, file: ffAsset.file }] },
+          },
+          { baseDir: RUNTIME_DIR, sourceId: source, signal: current.signal, onProgress: () => {} },
+        )
+        const archive = path.join(RUNTIME_DIR, FFMPEG_BINARY.dir, ffAsset.file)
+        const target = path.join(RUNTIME_DIR, 'ffmpeg')
+        await fsp.mkdir(target, { recursive: true })
+        if (fs.existsSync(archive)) await extractArchive(archive, target)
+        doneBytes += ffAsset.bytes
+        summary.push({ id: 'ffmpeg', label: 'ffmpeg / ffprobe', bytes: ffAsset.bytes })
       }
     }
 
@@ -563,11 +564,11 @@ export async function install({ source = 'auto', mode = 'basic' } = {}) {
       await downloadArtifact(
         {
           id: 'llama-cpp',
-          dir: '../runtime/llama-download',
+          dir: 'llama-download',
           approxBytes: 40_000_000,
           source: { type: 'github-assets', assets: [{ url: asset.url, file: asset.name }] },
         },
-        { sourceId: source, signal: current.signal, onProgress: () => {} },
+        { baseDir: RUNTIME_DIR, sourceId: source, signal: current.signal, onProgress: () => {} },
       )
       const { extractArchive } = await import('./downloader.js')
       const archive = path.join(RUNTIME_DIR, 'llama-download', asset.name)
@@ -587,6 +588,7 @@ export async function install({ source = 'auto', mode = 'basic' } = {}) {
       report({ stage: `下载 ${artifact.label}` })
       try {
         const result = await downloadArtifact(artifact, {
+          baseDir: dir,
           sourceId: source,
           signal: current.signal,
           onProgress: (event) => {
@@ -613,7 +615,6 @@ export async function install({ source = 'auto', mode = 'basic' } = {}) {
       ? `可选组件失败，已跳过：${optionalFailures.map((item) => `${item.label}（${item.error}）`).join('；')}。核心转写与翻译已就绪，可以正常使用。`
       : null
     // 把落盘位置写进任务，安装完成后用户能直接看到「装在哪」。
-    const dir = modelsDir()
     const job = updateJob({
       status: 'done',
       stage: warning ? '完成（部分可选组件已跳过）' : '完成',

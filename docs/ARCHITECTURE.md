@@ -9,6 +9,12 @@ dsh-podwave 是一个 DSH 插件，分两片：
 
 构建：`node build.mjs` 用 esbuild 打包 React 组件，用 PostCSS 把 CSS 选择器统一加上 `.podwave-root` 前缀，最后包成 `window.__ModuleLoader__.load({ id: 'dsh-podwave', factory })`。
 
+## 宿主兼容性
+
+- 按能力选择接口，不解析宿主版本分支。`src/dsh-workspaces.js` 从 `workspaceRegistry` 的默认环境读有序目录，旧版读工作区的 `path`。启动时先取最近更新的工作区；本机会话创建时，再按实际工作目录匹配最具体的目录。远程会话不改变本机目录。`src/models.js` 独立决定模型位置，不随升级迁移文件。
+- `src/dsh.js` 优先使用 `deepseekAuth`。探测时只记录可用性和端点，发送每个请求时按选定的计费方式和目的地址重新授权。旧版使用 `deepseekAccount.resolveRequestCredential` 或原来的 API Key 配置。若统一授权服务拒绝请求，不再尝试旧接口。
+- `npm run test:dsh` 用 PATH 中的 DSH 在独立的临时 web profile 组合实际 npm 包，不启动服务器。CI 在 push、PR 或手动运行时分别检查最低支持版、`latest` 和 `alpha`，并编译 `test/ci/` 的类型探针，核对路由、工作区、模型、语音与授权接口。此检查不代替实际界面验收。
+
 ## 分层
 
 ```

@@ -7,14 +7,16 @@
 // 用法：
 //   node scripts/privacy-scan.mjs          # 打包并扫描，干净则 exit 0
 //   node scripts/privacy-scan.mjs --keep   # 保留临时目录，方便人工复核
+//   node scripts/privacy-scan.mjs --output /path/to/release.tgz  # 只保留通过检查的包
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
+const ROOT = fileURLToPath(new URL('../', import.meta.url))
 
 // 绝对不该进包的东西：编译产物、模型权重、虚拟环境、本机运行时。
 const FORBIDDEN_PATHS = [
@@ -50,6 +52,9 @@ const TEXT_SKIP = /\.(png|jpg|jpeg|webp|gif|ico|woff2?|ttf|zip|tgz)$/i
 
 async function main() {
   const keep = process.argv.includes('--keep')
+  const outputIndex = process.argv.indexOf('--output')
+  const output = outputIndex < 0 ? null : process.argv[outputIndex + 1]
+  if (outputIndex >= 0 && !output) throw new Error('--output 需要指定文件名')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'podwave-privacy-'))
   const { stdout } = await run('npm', ['pack', '--json', '--pack-destination', tmp], {
     cwd: ROOT,
@@ -115,6 +120,7 @@ async function main() {
     for (const problem of problems) console.log(`❌ ${problem}`)
     console.log(`\n隐私检查未通过：${problems.length} 处问题，不要发布。`)
   } else {
+    if (output) fs.copyFileSync(tarball, output, fs.constants.COPYFILE_EXCL)
     console.log('\n✅ 隐私检查通过：包里没有家目录路径、凭证、模型权重或编译缓存。')
   }
 

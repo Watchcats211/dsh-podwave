@@ -6,6 +6,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import semver from 'semver'
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'podwave-dsh03-'))
@@ -29,9 +30,15 @@ function readReqBody(req) {
   })
 }
 
-test('package engines.dsh targets the installed DSH 0.3 prerelease', () => {
+test('DSH loader admits supported 0.x releases and prereleases, but not 1.0 previews', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
-  assert.equal(pkg.engines?.dsh, '^0.3.0-rc.4')
+  const supported = version => semver.satisfies(version, pkg.engines.dsh, { includePrerelease: true })
+  for (const version of ['0.3.0-rc.4', '0.3.0', '0.4.0-rc.2', '0.4.1-alpha.1', '0.5.0-rc.1', '0.5.0']) {
+    assert.equal(supported(version), true, version)
+  }
+  for (const version of ['0.2.9', '0.3.0-rc.3', '1.0.0-alpha.1', '1.0.0']) {
+    assert.equal(supported(version), false, version)
+  }
 })
 
 test('resolveConfigByPackage (DSH 0.3) is preferred for provider configs and speech channels', async () => {
@@ -268,6 +275,10 @@ test('host route registers required auth for DSH 0.3 and works without legacy re
     const health = await (await fetch(`http://127.0.0.1:${port}/podwave/api/health`)).json()
     assert.equal(health.app, 'podwave')
     assert.equal(health.ok, true)
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
+    assert.equal(health.version, pkg.version)
+    const setup = await (await fetch(`http://127.0.0.1:${port}/podwave/api/setup`)).json()
+    assert.equal(setup.version, pkg.version)
   } finally {
     await new Promise((resolve) => server.close(resolve))
     for (const dispose of effects.reverse()) {
