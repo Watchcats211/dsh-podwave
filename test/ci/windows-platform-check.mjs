@@ -52,8 +52,7 @@ if (process.platform === 'win32') {
     assert.notEqual(artifact.engine, 'mlx', `Windows 上默认模型不能是 MLX：${name}`)
     assert.ok(!artifact.platforms || artifact.platforms.includes('*'), `${name} 必须在当前平台可安装`)
   }
-  // 引擎判定必须认出来这是 ONNX/SenseVoice，而不是落进 MLX 分支
-  assert.equal(artifactByDir(expected.asrModel, 'asr').engine, 'onnx')
+  assert.equal(artifactByDir(expected.asrModel, 'asr').engine, platform.cuda ? 'moss' : 'onnx')
 }
 
 // 3. verify() 比对的是「本平台应有的模型」，不是只判非空

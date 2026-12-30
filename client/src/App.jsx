@@ -6,12 +6,15 @@ import TranscriptPanel from './components/TranscriptPanel.jsx'
 import LiveCaptionOverlay from './components/LiveCaptionOverlay.jsx'
 import ConfirmHost from './components/ConfirmHost.jsx'
 import { askConfirm } from './lib/confirm.js'
-import { listInputDevices, pickCaptureDevice, startLiveCapture } from './lib/audioCapture.js'
+import { startLiveCapture } from './lib/audioCapture.js'
+import { recoverLiveSource, startLiveSource } from './lib/liveSource.js'
+import { episodeStartPosition } from './lib/playback.js'
 import PopMenu, { MenuAction } from './components/PopMenu.jsx'
 import XyzPanel from './components/XyzPanel.jsx'
 import LiveHistoryPanel from './components/LiveHistoryPanel.jsx'
 import { useThemeControl } from './lib/theme.js'
 import { fmtTime, fmtDuration, fmtDate, initialOf, shortPath } from './lib/format.js'
+import { dropPaths, importSummary } from './lib/dropPaths.js'
 import { childDirs as buildChildDirs, crumbsFor, itemsUnderDir } from './lib/tree.js'
 import { TAG_COLORS, EPISODE_GROUP_MODES, computeFolderMove, filterEpisodesByColor, filterEpisodesByTag, getTagColorLabel, groupEpisodes, groupFoldersByTag } from './lib/folderLayout.js'
 import { jobLabel } from './lib/jobLabel.js'
@@ -243,9 +246,6 @@ export default function App() {
   const [liveNative, setLiveNative] = useState(false)
   // 采集来源：tap = 系统音频 helper（不用 BlackHole）；false = 浏览器 getUserMedia。
   const [liveTapMode, setLiveTapMode] = useState(false)
-  const [liveTapInfo, setLiveTapInfo] = useState(null)
-  // 独立窗开着的时候不在页面里再画一块字幕；停止时按这个偏好直接存/丢，不再弹「保存吗」。
-  const [liveSaveOnStop, setLiveSaveOnStop] = useState(true)
   // 这次监听预期会用系统原生字幕框：那么在它出来之前，页面里也绝对不能先冒一块——
   // 否则用户看到的就是「先一个框，再变成另一个框」。
   const [liveExpectNative, setLiveExpectNative] = useState(false)
@@ -270,8 +270,9 @@ export default function App() {
   const seekDraggingRef = useRef(false)
   // 实时字幕的采集句柄、待发队列、会话 id；放 ref 里是因为音频回调里读不到最新 state。
   const liveCaptureRef = useRef(null)
+  const liveStartingRef = useRef(null)
   const liveQueueRef = useRef([])
-  const liveSendingRef = useRef(false)
+  const liveSendingRef = useRef('')
   const liveSessionRef = useRef('')
   const liveLinesRef = useRef([])
   const liveLevelRef = useRef(0)
@@ -480,7 +481,7 @@ export default function App() {
     const timer = window.setInterval(() => {
       const silent = Date.now() - (liveLastSoundRef.current || 0)
       if (silent > 6000 && liveLinesRef.current.length === 0) {
-        setLiveHint('没收到声音。系统输出要选「多输出设备」（扬声器 + BlackHole 2ch），只选扬声器的话插件听不到')
+        setLiveHint('没收到声音。请确认正在播放声音，并已把系统音频送到所选输入设备（如 VB-Cable、立体声混音或 BlackHole）')
       } else if (silent < 1500) {
         setLiveHint('')
       }
@@ -490,31 +491,35 @@ export default function App() {
 
   // 往「独立置顶窗」推一屏内容；窗口没开时宿主会静默忽略。
   const pushLiveWindow = useCallback((payload) => {
+    const session = liveSessionRef.current
+    if (!session) return
     fetch(`${API}/live/window`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'update', payload }),
+      body: JSON.stringify({ action: 'update', session, payload }),
     }).catch(() => {})
   }, [])
 
   // 一段一段串行发给宿主：乱序到达会让字幕和译文错位，而且识别本身也吃不消并发。
   const pumpLive = useCallback(async () => {
-    if (liveSendingRef.current) return
-    liveSendingRef.current = true
+    const session = liveSessionRef.current
+    if (!session || liveSendingRef.current === session) return
+    liveSendingRef.current = session
     try {
-      while (liveQueueRef.current.length) {
+      while (liveSessionRef.current === session && liveQueueRef.current.length) {
         const segment = liveQueueRef.current.shift()
-        const session = liveSessionRef.current
-        if (!session) break
         try {
           const res = await fetch(
             `${API}/live/segment?session=${encodeURIComponent(session)}&start=${segment.start}&end=${segment.end}`,
             { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: segment.wav },
           )
           const data = await res.json().catch(() => ({}))
+          if (liveSessionRef.current !== session) return
           if (!res.ok) throw new Error(data.error || res.statusText)
           if (data.lines?.length) {
-            liveLinesRef.current = [...liveLinesRef.current, ...data.lines]
+            const fresh = data.lines.filter((line) => line.id > liveLastLineRef.current)
+            liveLinesRef.current = [...liveLinesRef.current, ...fresh]
+            liveLastLineRef.current = liveLinesRef.current.at(-1)?.id || 0
             setLiveLines(liveLinesRef.current)
             // 独立窗只显示「最新一句 + 上一句」，够读又不挡视线。
             const all = liveLinesRef.current
@@ -531,11 +536,11 @@ export default function App() {
           }
           setLiveError(data.lastError || '')
         } catch (err) {
-          setLiveError(err.message || String(err))
+          if (liveSessionRef.current === session) setLiveError(err.message || String(err))
         }
       }
     } finally {
-      liveSendingRef.current = false
+      if (liveSendingRef.current === session) liveSendingRef.current = ''
     }
   }, [pushLiveWindow])
 
@@ -551,17 +556,80 @@ export default function App() {
     }, 600)
   }, [pushLiveWindow])
 
-  const finishLive = useCallback(async (save) => {
-    setLiveStatus('saving')
-    const session = liveSessionRef.current
+  // 离开页面只释放本页设备，不关宿主会话。先摘掉 id，避免 stop 的尾句送入别的会话。
+  const releaseLiveCapture = useCallback(() => {
     liveSessionRef.current = ''
-    fetch(`${API}/live/window`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'close' }),
-    }).catch(() => {})
+    liveStartingRef.current?.abort()
+    liveStartingRef.current = null
+    liveQueueRef.current = []
+    const capture = liveCaptureRef.current
+    liveCaptureRef.current = null
+    capture?.stop().catch(() => {})
+  }, [])
+  useEffect(() => releaseLiveCapture, [releaseLiveCapture])
+
+  const resetLive = useCallback(() => {
+    releaseLiveCapture()
+    liveLastLineRef.current = 0
+    liveLinesRef.current = []
+    liveLevelRef.current = 0
+    setLiveLevel(0)
+    setLiveNative(false)
+    setLiveTapMode(false)
+    setLiveExpectNative(false)
+    setLiveStatus('idle')
+    setLiveLines([])
+    setLiveDraft('')
+    setLiveError('')
+    setLiveHint('')
+    setLiveDevice('')
+    setLiveStartedAt(0)
+  }, [releaseLiveCapture])
+
+  const restoreLive = useCallback((data, expectedId) => {
+    const live = recoverLiveSource(data, expectedId)
+    if (!live) return false
+    liveSessionRef.current = live.id
+    liveLinesRef.current = live.lines
+    liveLastLineRef.current = live.lastLineId
+    liveSaveOnStopRef.current = live.saveOnStop
+    setLiveLines(live.lines)
+    setLiveTapMode(live.tap)
+    setLiveNative(live.native)
+    setLiveExpectNative(false)
+    setLiveStartedAt(live.startedAt || Date.now())
+    setLiveDisplayMode(live.displayMode)
+    setLiveDevice(live.tap ? '系统音频' : '')
+    setLiveHint(live.tap ? data.hint || '' : '本页未采集声音。保存或放弃会结束原会话（包括其他窗口）；点 × 仅收起。')
+    setLiveStatus(live.status)
+    return true
+  }, [])
+
+  // 输入中断并不等于用户放弃字幕；保留原会话等待保存或明确放弃。
+  const liveInputEnded = useCallback((session, message) => {
+    if (liveSessionRef.current !== session) return
+    liveStartingRef.current?.abort()
+    liveCaptureRef.current = null
+    liveLevelRef.current = 0
+    setLiveLevel(0)
+    setLiveTapMode(false)
+    setLiveNative(false)
+    setLiveExpectNative(false)
+    setLiveDraft('')
+    setLiveError('')
+    setLiveHint(message)
+    setLiveStatus('asking')
+  }, [])
+
+  const finishLive = useCallback(async (save) => {
+    const session = liveSessionRef.current
+    if (!session) return
+    setLiveStatus('saving')
     try {
+      // 宿主按 id 校验会话、停止 tap 并关窗，不能另外发无归属的 close。
       const result = await sendJSON(`${API}/live/stop`, 'POST', { session, save: Boolean(save) })
+      if (liveSessionRef.current !== session) return
+      resetLive()
       if (result.saved) {
         loadLiveHistory()
         flash('实时字幕已保存，可在左侧「实时记录」查看')
@@ -569,78 +637,62 @@ export default function App() {
         flash('实时字幕已结束')
       }
     } catch (err) {
-      flash(`结束实时字幕失败：${err.message || err}`)
-    } finally {
-      // 独立字幕窗跟着这次监听一起收起（宿主的窗口进程也会因为管道关闭而退出）。
-      fetch(`${API}/live/window`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'close' }),
-      }).catch(() => {})
+      if (liveSessionRef.current !== session) return
       setLiveNative(false)
-      setLiveTapMode(false)
       setLiveExpectNative(false)
-      liveLastLineRef.current = 0
-      liveQueueRef.current = []
-      liveLinesRef.current = []
-      setLiveStatus('idle')
-      setLiveLines([])
-      setLiveDraft('')
-      setLiveError('')
-      setLiveDevice('')
-      setLiveStartedAt(0)
+      setLiveError(`结束实时字幕失败：${err.message || err}`)
+      setLiveStatus(liveTapMode ? 'listening' : 'asking')
     }
-  }, [flash, loadLiveHistory])
+  }, [flash, liveTapMode, loadLiveHistory, resetLive])
 
   const stopLive = useCallback(async () => {
-    if (liveTapMode) {
-      // 系统音频模式：先让宿主停掉采集（keep=true 保住会话），再把最后几句取回来，
-      // 这样「停止 → 问保存」之间不会丢句子。
-      try {
-        await sendJSON(`${API}/live/tap`, 'POST', { action: 'stop', keep: true })
-      } catch {
-        /* 采集可能已经自己退了 */
-      }
-      try {
-        const data = await getJSON(`${API}/live/lines?since=${liveLastLineRef.current}`)
-        if (Array.isArray(data?.lines) && data.lines.length) {
-          liveLinesRef.current = [...liveLinesRef.current, ...data.lines]
-          setLiveLines(liveLinesRef.current)
-          liveLastLineRef.current = liveLinesRef.current[liveLinesRef.current.length - 1]?.id || liveLastLineRef.current
-        }
-      } catch {
-        /* ignore */
-      }
-      if (liveLinesRef.current.length) {
-        // 有独立小窗时不在页面里弹「保存吗」——那会是第二个框。按设置直接存或丢。
-        await finishLive(liveSaveOnStop)
-      } else {
-        await finishLive(false)
-      }
-      return
-    }
+    if (liveStatus === 'starting') return resetLive()
+    const session = liveSessionRef.current
+    if (!session || liveStatus !== 'listening') return
+    setLiveStatus('saving')
     const capture = liveCaptureRef.current
     liveCaptureRef.current = null
     if (capture) await capture.stop().catch(() => {})
     // capture.stop() 会把最后半句推给队列，等它发完再决定「要不要保存」。
     const deadline = Date.now() + 5000
-    while ((liveQueueRef.current.length || liveSendingRef.current) && Date.now() < deadline) {
+    const pending = () => liveQueueRef.current.length || liveSendingRef.current === session
+    while (liveSessionRef.current === session && pending() && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 150))
     }
-    if (liveLinesRef.current.length && !liveNative) setLiveStatus('asking')
-    else await finishLive(liveLinesRef.current.length ? liveSaveOnStop : false)
-  }, [finishLive, liveNative, liveSaveOnStop, liveTapMode])
+    if (liveSessionRef.current !== session) return
+    // 原生模式沿用保存偏好，让宿主判断是否有内容；不能以本页还没收到字幕为由丢弃。
+    if (liveTapMode || liveNative) return finishLive(liveSaveOnStopRef.current)
+    if (!liveLinesRef.current.length && !pending()) {
+      const data = await getJSON(`${API}/live/lines?since=0&session=${encodeURIComponent(session)}`).catch(() => null)
+      if (liveSessionRef.current !== session) return
+      if (data?.alive === false) return resetLive()
+      if (data?.session?.id === session && data.count === 0) return finishLive(liveSaveOnStopRef.current)
+      if (data?.session?.id === session && data.lines?.length) {
+        liveLinesRef.current = data.lines
+        liveLastLineRef.current = data.lines.at(-1).id
+        setLiveLines(data.lines)
+      }
+    }
+    setLiveHint('')
+    setLiveStatus('asking')
+  }, [finishLive, liveStatus, liveNative, liveTapMode, resetLive])
 
-  // 轮询宿主实时会话状态：tap 模式拉增量字幕 + 滚字草稿；
-  // 浏览器采集 + 原生窗口模式也要轮询，否则用户在原生窗点 ✕ 时浏览器采集不会自动停掉。
+  // 在其他窗口结束会话时，本页也应释放设备。恢复的页面只读已有字幕和增量。
   useEffect(() => {
-    if ((!liveTapMode && !liveNative) || liveStatus !== 'listening') return undefined
+    const session = liveSessionRef.current
+    if (!session || (liveStatus !== 'listening' && liveStatus !== 'asking')) return undefined
     let cancelled = false
     const timer = window.setInterval(async () => {
       try {
-        const data = await getJSON(`${API}/live/lines?since=${liveLastLineRef.current}`)
-        if (cancelled) return
-        if (liveTapMode) {
+        const data = await getJSON(`${API}/live/lines?since=${liveLastLineRef.current}&session=${encodeURIComponent(session)}`)
+        if (cancelled || liveSessionRef.current !== session) return
+        if (data?.alive === false || (data?.session?.id && data.session.id !== session)) {
+          resetLive()
+          loadLiveHistory()
+          return
+        }
+        if (typeof data?.saveOnStop === 'boolean') liveSaveOnStopRef.current = data.saveOnStop
+        if (liveTapMode || liveStatus === 'asking') {
           let changed = false
           const next = [...liveLinesRef.current]
           if (Array.isArray(data?.lines) && data.lines.length) {
@@ -664,6 +716,12 @@ export default function App() {
             setLiveLines(next)
             liveLastLineRef.current = next[next.length - 1]?.id || liveLastLineRef.current
           }
+        }
+        if (liveTapMode) {
+          if (data?.running === false) {
+            liveInputEnded(session, data.lastError || '系统音频采集已中断，请检查系统音频权限。')
+            return
+          }
           setLiveDraft(typeof data?.draft === 'string' ? data.draft : '')
           if (['original', 'bilingual', 'translation'].includes(data?.displayMode)) {
             setLiveDisplayMode(data.displayMode)
@@ -675,35 +733,15 @@ export default function App() {
           if (typeof data?.hint === 'string' && data.hint !== liveHint) setLiveHint(data.hint)
           if (data?.lastError) setLiveError(String(data.lastError))
         }
-        if (data?.alive === false) {
-          // 会话已经在宿主那边结束了（例如在独立字幕窗里点了 ✕）：同时停掉浏览器采集与复位状态。
-          const capture = liveCaptureRef.current
-          liveCaptureRef.current = null
-          if (capture) capture.stop().catch(() => {})
-          liveSessionRef.current = ''
-          liveQueueRef.current = []
-          liveLastLineRef.current = 0
-          liveLinesRef.current = []
-          setLiveLines([])
-          setLiveDraft('')
-          setLiveNative(false)
-          setLiveTapMode(false)
-          setLiveExpectNative(false)
-          setLiveStatus('idle')
-          setLiveDevice('')
-          setLiveStartedAt(0)
-          setLiveHint('')
-          loadLiveHistory()
-        }
       } catch {
         /* 宿主重启时拉取会失败，下一轮自动恢复 */
       }
-    }, 500)
+    }, liveTapMode || liveNative ? 500 : 2000)
     return () => {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [liveTapMode, liveNative, liveStatus, liveHint, loadLiveHistory])
+  }, [liveTapMode, liveNative, liveStatus, liveHint, liveInputEnded, loadLiveHistory, resetLive])
 
   const changeLiveDisplayMode = useCallback((mode) => {
     if (!['original', 'bilingual', 'translation'].includes(mode)) return
@@ -714,6 +752,10 @@ export default function App() {
 
   // 打开独立置顶窗（两条采集路径共用）。打不开就留在页面浮层里，并说明原因。
   const openNativeWindow = useCallback(async (info = {}) => {
+    const session = liveSessionRef.current
+    const signal = liveStartingRef.current?.signal
+    const capture = liveCaptureRef.current
+    if (!session || info.tap?.supported === false) return false
     try {
       const opacity = Number.isFinite(Number(info.opacity)) ? Number(info.opacity) : 0.78
       const size = Number.isFinite(Number(info.fontSize)) ? Number(info.fontSize) : 18
@@ -724,7 +766,8 @@ export default function App() {
       setLiveStyleSize(size)
       setLiveWidth(width)
       setLiveDisplayMode(mode)
-      const opened = await sendJSON(`${API}/live/window`, 'POST', { action: 'open' })
+      const opened = await sendJSON(`${API}/live/window`, 'POST', { action: 'open', session })
+      if (signal?.aborted || liveSessionRef.current !== session || liveCaptureRef.current !== capture) return false
       if (opened?.ok) {
         setLiveNative(true)
         pushLiveWindow({
@@ -743,104 +786,86 @@ export default function App() {
       setLiveNative(false)
       if (opened?.error) flash(`独立字幕窗没打开，字幕显示在卡片里：${opened.error}`)
     } catch {
-      setLiveNative(false)
+      if (liveSessionRef.current === session) setLiveNative(false)
     }
     return false
   }, [flash, pushLiveWindow])
 
   const startLive = useCallback(async () => {
-    if (liveStatus === 'starting' || liveStatus === 'listening') return
+    if (liveStatus !== 'idle' || liveSessionRef.current || liveStartingRef.current) return
+    const request = new AbortController()
+    liveStartingRef.current = request
+    const { signal } = request
     setLiveError('')
-    setLiveLines([])
-    liveLinesRef.current = []
     setLiveStatus('starting')
     try {
       const info = await getJSON(`${API}/live`)
-      setLiveSaveOnStop(info.saveOnStop !== false)
+      if (signal.aborted) return
       liveSaveOnStopRef.current = info.saveOnStop !== false
       const displayMode = ['original', 'bilingual', 'translation'].includes(info.displayMode) ? info.displayMode : 'bilingual'
       setLiveDisplayMode(displayMode)
-      if (!info.ready) {
-        throw new Error(info.error || '所选语音识别通道不可用，请检查 Podwave 设置')
-      }
-      // 记住的上次设备优先；没有就挑一个最像「系统声音」的（BlackHole / VB-Cable 之类）。
-      let deviceId = info.deviceId || ''
-      let label = info.deviceLabel || ''
-      if (!deviceId) {
-        // 读不到设备列表不算致命（有些环境没有 enumerateDevices）：照样让系统给默认输入设备。
-        const devices = await listInputDevices().catch(() => [])
-        const picked = pickCaptureDevice(devices)
-        if (picked) {
-          deviceId = picked.deviceId
-          label = picked.label || ''
-        }
-      }
-      // 采集方式：能用系统音频就用（不需要装 BlackHole），起不来再退回浏览器采集。
-      const wantTap = info.tap?.supported !== false && info.source !== 'browser'
-      if (wantTap) {
-        setLiveExpectNative(true)
-        try {
-          const tapped = await sendJSON(`${API}/live/tap`, 'POST', { target: info.target || 'zh', displayMode, chunkMs: 200 })
-          if (tapped?.ok) {
-            setLiveTapInfo(tapped)
-            setLiveTapMode(true)
-            liveSessionRef.current = tapped.session?.id || ''
-            setLiveDevice('系统音频')
-            setLiveStartedAt(Date.now())
-            setLiveStatus('listening')
-            liveLastSoundRef.current = Date.now()
-            const opened = await openNativeWindow(info)
-            // 原生框没起来（没有 swiftc / 系统太老）：退回页面浮层，别让屏幕上什么都没有。
-            if (!opened) setLiveExpectNative(false)
-            return
-          }
-          setLiveExpectNative(false)
-          flash(`系统音频没起来，改用虚拟声卡：${tapped?.error || '未知原因'}`)
-        } catch (error) {
-          setLiveExpectNative(false)
-          flash(`系统音频没起来，改用虚拟声卡：${error.message || error}`)
-        }
-      }
-      setLiveTapMode(false)
-
-      const started = await sendJSON(`${API}/live/start`, 'POST', { target: info.target || 'zh', displayMode })
-      if (!started?.session?.id) throw new Error('宿主没给出会话 id')
-      liveSessionRef.current = started.session.id
-      const capture = await startLiveCapture({
-        deviceId,
-        onLevel: (value) => {
-          liveLevelRef.current = value
-          if (value > 0.004) liveLastSoundRef.current = Date.now()
+      const options = { target: info.target || 'zh', displayMode }
+      const started = await startLiveSource(info, {
+        startTap: () => {
+          setLiveExpectNative(true)
+          return sendJSON(`${API}/live/tap`, 'POST', { ...options, chunkMs: 200 })
         },
-        onSegment: (segment) => {
-          // 识别跟不上时最多排 9 段（约 40 秒），再多就丢最老的 —— 积压越久字幕越没意义。
-          if (liveQueueRef.current.length > 8) liveQueueRef.current.shift()
-          liveQueueRef.current.push(segment)
-          pumpLive()
+        onFallback: (error) => {
+          signal.throwIfAborted()
+          setLiveExpectNative(false)
+          flash(`系统音频没起来，改用浏览器输入设备：${error.message || error}`)
+        },
+        startBrowser: () => sendJSON(`${API}/live/start`, 'POST', options),
+        closeEmpty: (session) => sendJSON(`${API}/live/stop`, 'POST', { session, save: false }),
+        startCapture: (session) => {
+          return startLiveCapture({
+            signal,
+            deviceId: info.deviceId,
+            onLevel: (value) => {
+              if (liveSessionRef.current !== session) return
+              liveLevelRef.current = value
+              if (value > 0.004) liveLastSoundRef.current = Date.now()
+            },
+            onSegment: (segment) => {
+              if (liveSessionRef.current !== session) return
+              // 识别跟不上时最多排 9 段（约 40 秒），再多就丢最老的。
+              if (liveQueueRef.current.length > 8) liveQueueRef.current.shift()
+              liveQueueRef.current.push(segment)
+              pumpLive()
+            },
+            onEnded: () => liveInputEnded(session, '音频设备已断开，已停止采集。请在设置中检查输入设备。'),
+          })
         },
       })
-      liveCaptureRef.current = capture
-      setLiveDevice(capture.label || label || '系统声音')
-      setLiveStartedAt(Date.now())
+      if (signal.aborted) {
+        await started.capture?.stop()
+        return
+      }
+      const { kind, session, capture } = started
+      if (kind === 'existing') {
+        const data = await getJSON(`${API}/live/lines?since=0&session=${encodeURIComponent(session.id)}`)
+        if (signal.aborted) return
+        if (!restoreLive(data, session.id)) throw new Error('这次实时字幕已结束，请重试')
+        return
+      }
+      liveSessionRef.current = session.id
+      liveCaptureRef.current = capture || null
+      setLiveTapMode(kind === 'tap')
+      setLiveDevice(kind === 'tap' ? '系统音频' : capture.label || info.deviceLabel || '音频输入')
+      setLiveStartedAt(session.startedAt || Date.now())
       setLiveStatus('listening')
       liveLastSoundRef.current = Date.now()
-      await openNativeWindow(info)
-      if (deviceId && (deviceId !== info.deviceId || (capture.label || label) !== info.deviceLabel)) {
-        sendJSON(`${API}/live/settings`, 'PUT', { deviceId, deviceLabel: capture.label || label }).catch(() => {})
-      }
+      const opened = await openNativeWindow(info)
+      if (!opened && liveSessionRef.current === session.id) setLiveExpectNative(false)
     } catch (err) {
-      // 会话已经建好但采集失败：把宿主那边的空会话收掉，不然它会一直占着「当前会话」。
-      if (liveSessionRef.current) {
-        sendJSON(`${API}/live/stop`, 'POST', { session: liveSessionRef.current, save: false }).catch(() => {})
-      }
-      liveSessionRef.current = ''
-      liveCaptureRef.current = null
-      setLiveStatus('idle')
+      if (signal.aborted) return
+      resetLive()
       const message = err.message || String(err)
-      setLiveError(message)
       flash(`实时字幕没起来：${message}`)
+    } finally {
+      if (liveStartingRef.current === request) liveStartingRef.current = null
     }
-  }, [flash, liveStatus, pumpLive, pushLiveWindow, subtitleSize])
+  }, [flash, liveInputEnded, liveStatus, openNativeWindow, pumpLive, resetLive, restoreLive])
 
   const loadLibrary = useCallback(async () => {
     const data = await getJSON(`${API}/episodes`)
@@ -870,12 +895,7 @@ export default function App() {
         setFolderTagMap(state.folderTagMap || {})
         setFolderColors(state.folderColors || {})
         const live = await getJSON(`${API}/live/lines?since=0`).catch(() => null)
-        if (!cancelled && (live?.alive || live?.windowOpen || live?.running)) {
-          setLiveTapMode(Boolean(live?.running))
-          setLiveNative(Boolean(live?.windowOpen))
-          setLiveStartedAt(Date.now())
-          setLiveStatus('listening')
-        }
+        if (!cancelled && !liveStartingRef.current && !liveSessionRef.current) restoreLive(live)
         const data = await loadLibrary()
         if (cancelled) return
         const lastId = state.settings?.lastEpisodeId
@@ -906,7 +926,7 @@ export default function App() {
       }
     })()
     return () => { cancelled = true }
-  }, [loadLibrary])
+  }, [loadLibrary, restoreLive])
 
   useEffect(() => {
     if (!scan.running) return
@@ -1642,7 +1662,7 @@ export default function App() {
     }
   }, [visible, ordered])
 
-  const selectEpisode = useCallback((item, autoplay = true) => {
+  const selectEpisode = useCallback((item, autoplay = true, startAt) => {
     const audio = audioRef.current
     if (!audio || !item) return
     if (currentRef.current && currentRef.current.id === item.id) {
@@ -1656,10 +1676,9 @@ export default function App() {
     setCurrent(item)
     setDetailId((prev) => (prev ? item.id : prev))
     setDuration(item.duration || 0)
-    const saved = progress[item.id]?.position || 0
-    const resume = saved > 5 && (!item.duration || saved < item.duration - 10) ? saved : 0
-    pendingSeekRef.current = resume
-    setPosition(resume)
+    const start = episodeStartPosition(progress[item.id]?.position, item.duration, startAt)
+    pendingSeekRef.current = start
+    setPosition(start)
     if (item.source === 'xyz') {
       audio.src = mediaBaseRef.current
         ? `${mediaBaseRef.current}/xyz/${item.id.slice(3)}/audio`
@@ -1704,9 +1723,9 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [query])
 
-  const openEpisode = useCallback((item, autoplay = true) => {
+  const openEpisode = useCallback((item, autoplay = true, startAt) => {
     if (!item) return
-    selectEpisode(item, autoplay)
+    selectEpisode(item, autoplay, startAt)
     setDetailId(item.id)
   }, [selectEpisode])
 
@@ -1718,11 +1737,18 @@ export default function App() {
     const fallback = Number(durationRef.current) || 0
     const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : fallback
     const target = Math.max(0, total > 0 ? Math.min(raw, total) : raw)
+    // 元数据加载中连续点选同集不同命中时，以最后一次定位为准。
+    if (audio.readyState === 0) {
+      pendingSeekRef.current = target
+      setPosition(target)
+      return
+    }
     try {
       audio.currentTime = target
     } catch {
       // 元数据还没就绪时赋值可能抛错，等 loadedmetadata 后再恢复
       pendingSeekRef.current = target
+      setPosition(target)
       return
     }
     setPosition(target)
@@ -1737,8 +1763,7 @@ export default function App() {
       setDetailId(item.id)
       return
     }
-    pendingSeekRef.current = hit.start
-    openEpisode(item, false)
+    openEpisode(item, false, hit.start)
   }, [items, openEpisode, seekTo])
 
   const seekRatio = useCallback((event) => {
@@ -1907,7 +1932,7 @@ export default function App() {
     setDuration(total)
     const seekToValue = pendingSeekRef.current
     pendingSeekRef.current = 0
-    if (seekToValue > 0 && seekToValue < total - 1) {
+    if (seekToValue > 0 && seekToValue < total) {
       audio.currentTime = seekToValue
       setPosition(seekToValue)
     }
@@ -1970,53 +1995,57 @@ export default function App() {
   }
 
   const handleDropFiles = async (dataTransfer) => {
-    const files = [...(dataTransfer?.files || [])]
-    const paths = files.map((file) => file.path).filter((item) => typeof item === 'string' && item)
-    const uriPaths = String(dataTransfer?.getData('text/uri-list') || '')
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.startsWith('file://'))
-      .map((line) => decodeURIComponent(line.replace(/^file:\/\//, '')))
-    const direct = [...new Set([...paths, ...uriPaths])]
+    const direct = dropPaths(dataTransfer)
     if (direct.length) {
       try {
         const result = await sendJSON(`${API}/import/paths`, 'POST', { paths: direct })
         await loadLibrary()
-        flash(result.added ? `已添加 ${result.added} 个文件夹` : '这些文件夹已经在媒体库里了')
+        flash(importSummary(result))
       } catch (err) {
         setError(err.message)
       }
       return
     }
-    const audioFiles = files.filter((file) => file.size > 0)
-    if (!audioFiles.length) {
-      flash('拖进来的是文件夹，请用「选择文件夹」')
+    const files = [...(dataTransfer?.files || [])]
+    const uploads = files.filter((file) => file.size > 0)
+    if (!uploads.length) {
+      flash('没有可上传的文件。如果是文件夹，请用「选择文件夹」')
       return
     }
     const batch = `drop-${Date.now()}`
     let folder = ''
     let ok = 0
-    for (const file of audioFiles) {
+    let firstError = ''
+    for (const file of uploads) {
       try {
         const res = await fetch(`${API}/import/upload?name=${encodeURIComponent(file.name)}&batch=${batch}`, { method: 'POST', body: file })
-        const data = await res.json()
-        if (res.ok) {
-          folder = data.folder || folder
-          ok += 1
-        }
-      } catch {
-        /* 单个文件失败不影响其它文件 */
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.folder) throw new Error(data?.error || '上传失败')
+        folder = data.folder
+        ok += 1
+      } catch (err) {
+        firstError ||= err.message || '上传失败'
       }
     }
-    if (folder) {
-      try {
-        await sendJSON(`${API}/folders`, 'POST', { path: folder })
-      } catch {
-        /* 同一天的重复导入会返回 409 */
-      }
+    const skipped = files.length - ok
+    const reason = firstError && skipped > 1 ? `首个错误：${firstError}` : firstError || '空文件或文件夹'
+    const note = skipped ? `；跳过 ${skipped} 项（${reason}）` : ''
+    if (!ok) {
+      setError(`导入失败${note}`)
+      return
     }
-    await loadLibrary()
-    flash(ok ? `已导入 ${ok} 个音频` : '导入失败，请重试')
+    try {
+      await sendJSON(`${API}/folders`, 'POST', { path: folder })
+    } catch (err) {
+      setError(`已上传 ${ok} 个音频，但添加到媒体库失败：${err.message}${note}`)
+      return
+    }
+    try {
+      await loadLibrary()
+      flash(`已导入 ${ok} 个音频${note}`)
+    } catch (err) {
+      setError(`已添加文件夹，但刷新媒体库失败：${err.message}${note}`)
+    }
   }
 
   const onDrop = async (event) => {
@@ -2734,13 +2763,13 @@ export default function App() {
         onClick={() => {
           if (liveStatus === 'idle') startLive()
           else if (liveStatus === 'listening') stopLive()
-          else if (liveStatus === 'asking') finishLive(false)
+          else if (liveStatus === 'asking') finishLive(true)
         }}
         disabled={liveStatus === 'starting' || liveStatus === 'saving'}
-        title={liveStatus === 'idle' ? '实时字幕：听系统正在播放的声音（YouTube、直播、会议都能用）' : '停止并关闭实时字幕'}
+        title={liveStatus === 'idle' ? '实时字幕：听系统正在播放的声音（YouTube、直播、会议都能用）' : liveStatus === 'asking' ? '结束并保存这次字幕' : '停止并关闭实时字幕'}
       >
         <span className="live-dot" aria-hidden="true" />
-        <span>{liveStatus === 'starting' ? '打开字幕窗…' : liveStatus === 'saving' ? '正在停止…' : liveStatus !== 'idle' ? '停止字幕' : '实时字幕'}</span>
+        <span>{liveStatus === 'starting' ? '打开字幕窗…' : liveStatus === 'saving' ? '正在停止…' : liveStatus === 'asking' ? '保存字幕' : liveStatus !== 'idle' ? '停止字幕' : '实时字幕'}</span>
       </button>
       <button className={`tool-btn ${jobsOpen ? 'is-on' : ''}`} onClick={() => setJobsOpen((value) => !value)} title="转写任务">
         <Icon name="tasks" size={14} />
@@ -4014,7 +4043,7 @@ export default function App() {
           hint={liveHint}
           onStop={stopLive}
           onSave={finishLive}
-          onClose={() => finishLive(false)}
+          onClose={resetLive}
         />
       ) : null}
 

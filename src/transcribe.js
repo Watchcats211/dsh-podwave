@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { DATA_DIR, getState } from './state.js'
 import { loadModelConfig, localModelMeta, modelDir } from './models.js'
 import { ffmpegPath, ffprobePath, killTree, venvBin, venvPython } from './platform.js'
+import { pythonEnv } from './python-env.js'
 import { getSection } from './config.js'
 import { API_CHUNK_SECONDS, REALTIME_CHUNK_SECONDS, asrApiConfig, asrProvider, buildApiLines, transcribeChunk } from './asr-api.js'
 import { ensureDshAsrReady } from './dsh.js'
@@ -37,8 +38,6 @@ const SHERPA_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '.
 const MOSS_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'moss_server.py')
 // MOSS 单次能吞 90 分钟，但段太长会拖慢首行出字、也更容易 OOM；5 分钟一段（P0 实测最优）。
 const MOSS_CHUNK_SECONDS = 300
-const FFMPEG = process.env.PODWAVE_FFMPEG || ffmpegPath() || 'ffmpeg'
-const FFPROBE = process.env.PODWAVE_FFPROBE || ffprobePath() || 'ffprobe'
 
 // 估算进度用：转写速度约 3.2x 实时（含每次启动加载模型的固定开销）。
 const SPEED = 3.2
@@ -645,12 +644,17 @@ function waitChild(child) {
   })
 }
 
+// 宿主加载后还可以一键安装工具。每个任务解析一次，所有分块和本地模型共用。
+function mediaTools() {
+  return { ffmpeg: ffmpegPath() || 'ffmpeg', ffprobe: ffprobePath() || 'ffprobe' }
+}
+
 function runCapture(command, args) {
   return new Promise((resolve) => {
     let output = ''
     let child
     try {
-      child = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'] })
+      child = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
     } catch {
       resolve('')
       return
@@ -667,7 +671,7 @@ function runProcess(command, args) {
   return new Promise((resolve) => {
     let child
     try {
-      child = spawn(command, args, { stdio: 'ignore' })
+      child = spawn(command, args, { stdio: 'ignore', windowsHide: true })
     } catch {
       resolve(-1)
       return
@@ -677,12 +681,13 @@ function runProcess(command, args) {
   })
 }
 
-async function probeDuration(file) {
+async function probeDuration(file, ffprobe) {
   return new Promise((resolve) => {
     let child
     try {
-      child = spawn(FFPROBE, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file], {
+      child = spawn(ffprobe, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file], {
         stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
       })
     } catch {
       resolve(0)
@@ -698,8 +703,8 @@ async function probeDuration(file) {
 }
 
 // 用 ffmpeg 把长音频切成若干块；先尝试不重编码（-c copy），失败再转 AAC。
-async function detectSilenceMidpoints(file) {
-  const output = await runCapture(FFMPEG, [
+async function detectSilenceMidpoints(file, ffmpeg) {
+  const output = await runCapture(ffmpeg, [
     '-hide_banner',
     '-nostats',
     '-i', file,
@@ -737,7 +742,7 @@ export function planCuts(duration, chunkSeconds, silences) {
   return cuts.filter((value, index, list) => index === 0 || value > list[index - 1] + 5)
 }
 
-async function splitAudioAt(file, dir, cuts, shouldCancel, provider) {
+async function splitAudioAt(file, dir, cuts, shouldCancel, provider, { ffmpeg, ffprobe }) {
   await mkdir(dir, { recursive: true })
   const wav = wantWav(provider)
   const parts = []
@@ -748,16 +753,16 @@ async function splitAudioAt(file, dir, cuts, shouldCancel, provider) {
     const ext = wav ? 'wav' : 'm4a'
     const out = path.join(dir, `chunk-${String(index).padStart(3, '0')}.${ext}`)
     const code = wav
-      ? await runProcess(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-ss', String(start), '-to', String(end), '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', out])
-      : await runProcess(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-ss', String(start), '-to', String(end), '-vn', '-c:a', 'aac', '-b:a', '96k', out])
+      ? await runProcess(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-ss', String(start), '-to', String(end), '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', out])
+      : await runProcess(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-ss', String(start), '-to', String(end), '-vn', '-c:a', 'aac', '-b:a', '96k', out])
     if (code !== 0) throw new Error('音频切分失败（ffmpeg）')
-    const actual = (await probeDuration(out)) || end - start
+    const actual = (await probeDuration(out, ffprobe)) || end - start
     parts.push({ index, start: round2(start), end: round2(start + actual), file: out, duration: round2(actual) })
   }
   return parts
 }
 
-async function splitAudio(file, dir, chunkSeconds, provider) {
+async function splitAudio(file, dir, chunkSeconds, provider, { ffmpeg, ffprobe }) {
   await mkdir(dir, { recursive: true })
   const wav = wantWav(provider)
   const ext = wav ? 'wav' : 'm4a'
@@ -765,10 +770,10 @@ async function splitAudio(file, dir, chunkSeconds, provider) {
   const base = ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-f', 'segment', '-segment_time', String(chunkSeconds), '-reset_timestamps', '1']
   let code
   if (wav) {
-    code = await runProcess(FFMPEG, [...base, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', pattern])
+    code = await runProcess(ffmpeg, [...base, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', pattern])
   } else {
-    code = await runProcess(FFMPEG, [...base, '-c', 'copy', pattern])
-    if (code !== 0) code = await runProcess(FFMPEG, [...base, '-c:a', 'aac', '-b:a', '96k', pattern])
+    code = await runProcess(ffmpeg, [...base, '-c', 'copy', pattern])
+    if (code !== 0) code = await runProcess(ffmpeg, [...base, '-c:a', 'aac', '-b:a', '96k', pattern])
   }
   if (code !== 0) throw new Error('音频切分失败（ffmpeg）')
   const names = (await readdir(dir)).filter((name) => new RegExp(`\\.${ext}$`, 'i').test(name)).sort()
@@ -777,7 +782,7 @@ async function splitAudio(file, dir, chunkSeconds, provider) {
   let start = 0
   for (const [index, name] of names.entries()) {
     const full = path.join(dir, name)
-    const duration = (await probeDuration(full)) || chunkSeconds
+    const duration = (await probeDuration(full, ffprobe)) || chunkSeconds
     parts.push({ index, start: round2(start), end: round2(start + duration), file: full, duration: round2(duration) })
     start += duration
   }
@@ -785,13 +790,13 @@ async function splitAudio(file, dir, chunkSeconds, provider) {
 }
 
 // 生成或复用切块计划；计划存 .work/<id>/meta.json，块结果在 .work/<id>/results/<index>.json。
-async function ensurePlan(episode, workDir, shouldCancel, provider = asrProvider(), chunkSecondsOverride, asrChannelId = null) {
+async function ensurePlan(episode, workDir, tools, shouldCancel, provider = asrProvider(), chunkSecondsOverride, asrChannelId = null) {
   const api = provider === 'api'
   const { chunkMinutes } = transcribeConfig()
   // 云端接口硬限制单次 120 秒：整段转写用 100 秒的大块，实时跟播用 12 秒的小块。
   // 本地引擎沿用设置里的 chunkMinutes。
   const chunkSeconds = chunkSecondsOverride || (api ? API_CHUNK_SECONDS : Math.round(chunkMinutes * 60))
-  const duration = Number(episode.duration) || (await probeDuration(episode.file)) || 0
+  const duration = Number(episode.duration) || (await probeDuration(episode.file, tools.ffprobe)) || 0
   if (!duration) throw new Error('无法读取音频时长（ffprobe）')
   const metaPath = path.join(workDir, 'meta.json')
   let meta = null
@@ -818,12 +823,12 @@ async function ensurePlan(episode, workDir, shouldCancel, provider = asrProvider
   if (single) {
     parts = [{ index: 0, start: 0, end: round2(duration), file: episode.file, duration: round2(duration) }]
   } else {
-    const silences = await detectSilenceMidpoints(episode.file).catch(() => [])
+    const silences = await detectSilenceMidpoints(episode.file, tools.ffmpeg).catch(() => [])
     if (shouldCancel && shouldCancel()) throw new Error('用户取消了转写')
     const cuts = planCuts(duration, chunkSeconds, silences)
     parts = cuts.length > 2
-      ? await splitAudioAt(episode.file, path.join(workDir, 'parts'), cuts, shouldCancel, provider)
-      : await splitAudio(episode.file, path.join(workDir, 'parts'), chunkSeconds, provider)
+      ? await splitAudioAt(episode.file, path.join(workDir, 'parts'), cuts, shouldCancel, provider, tools)
+      : await splitAudio(episode.file, path.join(workDir, 'parts'), chunkSeconds, provider, tools)
   }
   const plan = { duration: round2(duration), chunkSeconds, chunked: !single, parts, ...(api ? { asrChannelId } : {}) }
   await writeFile(metaPath, JSON.stringify(plan, null, 2), 'utf8')
@@ -1217,11 +1222,13 @@ async function runJob(item, entry, slotSet) {
     })
     if (force) await rm(work, { recursive: true, force: true })
     await mkdir(work, { recursive: true })
+    const tools = mediaTools()
     plan = await prepareSemaphore.run(
       () =>
         ensurePlan(
           episode,
           work,
+          tools,
           () => cancelRequested.has(key) || entry.abortController.signal.aborted,
           undefined,
           currentAsrModel().engine === 'moss' ? MOSS_CHUNK_SECONDS : undefined,
@@ -1284,16 +1291,17 @@ async function runJob(item, entry, slotSet) {
       const command = scripted ? venvPython() : CLI
       // MOSS 用 transformers 的 load_audio 解码，需要能在 PATH 里找到 ffmpeg；
       // 插件自带的 ffmpeg 不一定在 PATH 上，这里显式补进第一个位置。
-      const ffmpegDir = path.dirname(FFMPEG)
+      const ffmpegDir = path.dirname(tools.ffmpeg)
       const pathEnv = ffmpegDir && ffmpegDir !== '.' ? `${ffmpegDir}${path.delimiter}${process.env.PATH || ''}` : process.env.PATH
       child = spawn(command, buildBatchArgs(missing.map((part) => part.file), cliDir), {
-        env: { ...process.env, PATH: pathEnv, HF_HUB_OFFLINE: '1', TOKENIZERS_PARALLELISM: 'false' },
+        env: pythonEnv({ PATH: pathEnv, HF_HUB_OFFLINE: '1', TOKENIZERS_PARALLELISM: 'false' }),
+        windowsHide: true,
         stdio: ['ignore', 'ignore', 'pipe'],
       })
       entry.child = child
       upsertJob({ key, pid: child.pid || null })
-      child.stderr.on('data', (chunk) => {
-        stderrTail = (stderrTail + chunk.toString()).slice(-4000)
+      child.stderr?.setEncoding('utf8').on('data', (chunk) => {
+        stderrTail = (stderrTail + chunk).slice(-4000)
       })
     }
 
@@ -1333,13 +1341,18 @@ async function runJob(item, entry, slotSet) {
       })
     }
 
-    const ticker = setInterval(() => {
-      tick().catch(() => {})
-    }, 1000)
     let code = 0
-    if (child) code = await waitChild(child)
-    clearInterval(ticker)
-    entry.child = null
+    if (child) {
+      const ticker = setInterval(() => {
+        tick().catch(() => {})
+      }, 1000)
+      try {
+        code = await waitChild(child)
+      } finally {
+        clearInterval(ticker)
+        entry.child = null
+      }
+    }
     await ingest()
     const counts = countResults(resultsDir, plan)
 
@@ -1718,6 +1731,7 @@ async function runApiJob(item, entry, slotSet) {
         ensurePlan(
           episode,
           work,
+          mediaTools(),
           () => cancelRequested.has(key) || entry.abortController.signal.aborted,
           'api',
           realtime ? REALTIME_CHUNK_SECONDS : undefined,

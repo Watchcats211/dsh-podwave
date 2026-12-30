@@ -178,6 +178,22 @@ test('host: 实时字幕能识别、翻译、落盘，缺 key 时明确拒绝', 
     assert.equal(status.deviceLabel, 'BlackHole 2ch')
     assert.equal(status.session.count, 4, '读状态不会动会话')
 
+    // 刷新后恢复的是同一个会话。另一个页面的旧请求不能写进来或误结束当前会话。
+    const post = (route, body) => fetch(api(route), { method: 'POST', body: JSON.stringify(body) })
+    const recovered = await (await fetch(api('live/lines?since=0'))).json()
+    assert.equal(recovered.session.id, sessionId)
+    assert.equal(recovered.saveOnStop, false)
+    assert.equal(recovered.lines.length, 4)
+    const joined = await (await post('live/start', {})).json()
+    assert.equal(joined.existing, true)
+    assert.equal(joined.session.id, sessionId)
+    assert.equal((await (await fetch(api('live/lines?session=stale'))).json()).alive, false)
+    assert.equal((await post('live/segment?session=stale', {})).status, 409)
+    assert.equal((await post('live/tap', { session: 'stale', action: 'stop' })).status, 409)
+    assert.equal((await post('live/window', { session: 'stale', action: 'close' })).status, 409)
+    assert.equal((await post('live/stop', { session: 'stale', save: false })).status, 409)
+    assert.equal((await post('live/stop', { save: false })).status, 409)
+
     // 6. 结束并保存
     const stopped = await (
       await fetch(api('live/stop'), {

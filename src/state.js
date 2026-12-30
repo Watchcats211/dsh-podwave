@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
+import { setTimeout as delay } from 'node:timers/promises'
 
 // 允许用 PODWAVE_DATA_DIR 覆盖数据目录（测试、便携安装或自定义位置）。
 export const DATA_DIR = process.env.PODWAVE_DATA_DIR
@@ -29,6 +30,20 @@ const DEFAULT_STATE = {
 let state = structuredClone(DEFAULT_STATE)
 let saveTimer = null
 let saveChain = Promise.resolve()
+let loadError = null
+
+// 索引器、杀毒软件可能短暂锁定状态文件。磁盘满、无效数据等不是锁，不反复尝试。
+async function retryFileLock(operation) {
+  const retries = [30, 90, 180]
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (attempt >= retries.length || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error
+      await delay(retries[attempt])
+    }
+  }
+}
 
 function sanitizeFolderNames(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
@@ -83,9 +98,12 @@ export async function initState() {
   await fsp.mkdir(DATA_DIR, { recursive: true })
   await fsp.mkdir(COVERS_DIR, { recursive: true })
   try {
-    const raw = await fsp.readFile(STATE_FILE, 'utf8')
+    const raw = await retryFileLock(() => fsp.readFile(STATE_FILE, 'utf8'))
     const parsed = JSON.parse(raw)
-    const folders = Array.isArray(parsed.folders) ? parsed.folders : []
+    const folders = parsed?.folders
+    if (!Array.isArray(folders) || !folders.every(folder => typeof folder === 'string' && folder.trim())) {
+      throw new Error('无效的媒体库文件夹列表')
+    }
     const folderTags = sanitizeFolderTags(parsed.folderTags)
     const validFolders = new Set(folders)
     const validTagIds = new Set(folderTags.map((tag) => tag.id))
@@ -99,9 +117,16 @@ export async function initState() {
       folderColors: sanitizeFolderColors(parsed.folderColors, validFolders),
       settings: { ...DEFAULT_STATE.settings, ...(parsed.settings || {}) },
     }
-  } catch {
-    // First run, or the file was removed by the user.
+  } catch (error) {
+    // 不能把读取失败当成空库：这会覆盖原进度，还会把正在用的导入副本列为可清理。
+    if (error.code !== 'ENOENT') {
+      loadError = Object.assign(new Error('无法读取媒体库状态，已暂停写入和清理。请检查 state.json 的权限或内容后重试。'), {
+        code: error.code || 'INVALID_STATE', status: 503,
+      })
+      throw loadError
+    }
   }
+  loadError = null
   return state
 }
 
@@ -118,10 +143,14 @@ export function scheduleSave() {
 }
 
 export function flushState() {
-  saveChain = saveChain.then(async () => {
+  // 这次错误仍交给调用方，但不能让后续的保存永远跳过。
+  saveChain = saveChain.catch(() => {}).then(async () => {
+    if (loadError) throw loadError
     const tmp = `${STATE_FILE}.tmp`
-    await fsp.writeFile(tmp, JSON.stringify(state, null, 2))
-    await fsp.rename(tmp, STATE_FILE)
+    const contents = JSON.stringify(state, null, 2)
+    await retryFileLock(() => fsp.writeFile(tmp, contents))
+    // 始终原子替换，绝不先删旧进度。
+    await retryFileLock(() => fsp.rename(tmp, STATE_FILE))
   })
   return saveChain
 }

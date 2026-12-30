@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import ConfirmHost from './components/ConfirmHost.jsx'
 import { askConfirm } from './lib/confirm.js'
 import { useThemeControl } from './lib/theme.js'
 import css from './styles.prefixed.css'
@@ -38,6 +39,51 @@ function fmtBytes(value) {
   if (bytes < 1024 ** 2) return `${Math.round(bytes / 1024)} KB`
   if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
   return `${(bytes / 1024 ** 3).toFixed(1)} GB`
+}
+
+function setupEstimate(plan) {
+  if (!plan?.totalBytes) return ''
+  const partial = plan.items?.some((item) => !item.bytes)
+  return `${partial ? '已知大小约' : '约需下载'} ${fmtBytes(plan.totalBytes)}`
+}
+
+function setupConfirmation(plan) {
+  const local = plan.mode === 'local'
+  const lines = plan.items.map((item) => `· ${item.label}：${item.bytes ? fmtBytes(item.bytes) : item.note || '大小未知'}`)
+  return {
+    title: local ? '安装离线能力？' : '安装基础工具？',
+    message: [
+      ...lines,
+      setupEstimate(plan),
+      local ? '安装完成后将选用本机推荐的转写和翻译模型。' : '不安装 Python 或离线模型。',
+    ].filter(Boolean).join('\n'),
+    confirmLabel: '确认安装',
+  }
+}
+
+// 高级设置也可主动装离线模型；确认必须取本次点击对应的清单，不能沿用云端预览。
+async function requestSetup(mode, source) {
+  const plan = await getJSON(`${API}/setup/plan?source=${source}&mode=${mode}`)
+  if (plan.mode !== mode || plan.source !== source || !Array.isArray(plan.items)
+    || (mode === 'basic' && plan.items.some((item) => item.id !== 'ffmpeg'))) {
+    throw new Error('安装计划不匹配，请刷新设置页后重试。')
+  }
+  if (plan.blocked) throw new Error(plan.blocked)
+  if (!plan.items.length) return 'ready'
+  if (!(await askConfirm(setupConfirmation(plan)))) return 'cancelled'
+  await sendJSON(`${API}/setup/install`, 'POST', { source, mode })
+  return 'started'
+}
+
+function SetupCheck({ ok, optional, label, detail, bytes }) {
+  return (
+    <li className={ok ? 'setup-component ready' : 'setup-component'}>
+      <span className="setup-dot" style={!ok && optional ? { background: 'var(--dim)' } : undefined} />
+      <span className="setup-component-label">{label}{optional ? '（可选）' : ''}</span>
+      <span className="setup-component-detail" title={detail}>{detail}</span>
+      {!ok && !optional && bytes ? <span className="setup-component-size">{fmtBytes(bytes)}</span> : null}
+    </li>
+  )
 }
 
 function fmtDate(ms) {
@@ -155,10 +201,12 @@ export default function SettingsPage() {
 
   // 环境安装与版本
   const [setup, setSetup] = useState(null)
+  const setupRevision = useRef(0)
   const [setupPlan, setSetupPlan] = useState(null)
   const [verifyResult, setVerifyResult] = useState(null)
   const [verifyBusy, setVerifyBusy] = useState(false)
   const [setupSource, setSetupSource] = useState('auto')
+  const [setupConfirming, setSetupConfirming] = useState(false)
   const [setupBusy, setSetupBusy] = useState(false)
   const [updateInfo, setUpdateInfo] = useState(null)
   const [updateBusy, setUpdateBusy] = useState(false)
@@ -277,14 +325,28 @@ export default function SettingsPage() {
     load()
   }, [load])
 
+  // 首屏 load 已含扫描结果。方案切换后重新判断必需项，丢弃旧方案迟到的检查结果。
+  const setupLoaded = Boolean(setup)
+  useEffect(() => {
+    if (!setupLoaded) return
+    const revision = ++setupRevision.current
+    if (revision === 1) return
+    setVerifyResult(null)
+    getJSON(`${API}/setup`)
+      .then((data) => { if (revision === setupRevision.current) setSetup(data) })
+      .catch(() => {})
+  }, [setupLoaded, asrProviderUi, provider, asrModel, translateModel, storage?.dir])
+
   useEffect(() => {
     let cancelled = false
     const wantLocal = asrProviderUi === 'local' || provider === 'local'
-    getJSON(`${API}/setup/plan?source=${setupSource}&mode=${wantLocal ? 'local' : 'basic'}`)
+    setSetupPlan(null)
+    if (!wantLocal) return
+    getJSON(`${API}/setup/plan?source=${setupSource}&mode=local`)
       .then((data) => { if (!cancelled) setSetupPlan(data) })
       .catch(() => {})
     return () => { cancelled = true }
-  }, [setupSource, asrProviderUi, provider, setup?.job?.status])
+  }, [setupSource, asrProviderUi, provider, setup?.job?.status, storage?.dir])
 
   useEffect(() => {
     if (!setupBusy && setup?.job?.status !== 'running') return undefined
@@ -480,16 +542,26 @@ export default function SettingsPage() {
   }
 
   const startSetup = async (mode = 'basic') => {
+    if (setupRunning || setupConfirming) return
     setError('')
-    setSetupBusy(true)
+    setSetupConfirming(true)
     try {
-      await sendJSON(`${API}/setup/install`, 'POST', { source: setupSource, mode })
+      const result = await requestSetup(mode, setupSource)
+      if (result === 'cancelled') return
+      if (result === 'ready') {
+        setSetup(await getJSON(`${API}/setup`))
+        flash(mode === 'local' ? '离线组件已齐全，无需下载' : '基础工具已齐全，无需下载')
+        return
+      }
+      setSetupBusy(true)
+      setVerifyResult(null)
       const data = await getJSON(`${API}/setup`)
       setSetup(data)
-      flash(mode === 'local' ? '开始下载离线运行环境与模型…' : '开始安装基础组件…')
+      if (data.job?.status === 'running') flash(mode === 'local' ? '开始下载离线运行环境与模型…' : '开始安装基础工具…')
     } catch (err) {
-      setSetupBusy(false)
       setError(err.message)
+    } finally {
+      setSetupConfirming(false)
     }
   }
 
@@ -503,11 +575,13 @@ export default function SettingsPage() {
   }
 
   const runVerify = async () => {
+    const revision = setupRevision.current
     setVerifyBusy(true)
     try {
       const data = await getJSON(`${API}/setup/verify`)
+      if (revision !== setupRevision.current) return
       setVerifyResult(data)
-      flash(data.ok ? '环境检查全部通过' : '部分检查项未通过')
+      flash(data.ok ? '必需项检查通过' : '部分必需项未通过')
     } catch (err) {
       flash(err.message || '检查失败')
     } finally {
@@ -674,6 +748,8 @@ export default function SettingsPage() {
 
   const localAsrReady = Boolean(transcribeInfo?.installed && transcribeInfo?.modelReady)
   const localTranslateReady = Boolean(trConfig?.localReady)
+  const basicTools = setup?.components?.find((item) => item.id === 'ffmpeg')
+  const needsBasicInstall = basicTools?.ready === false
   const needsLocalInstall =
     (asrProviderUi === 'local' && !localAsrReady) || (provider === 'local' && !localTranslateReady)
   const hasKey = Boolean(trConfig?.hasApiKey || transcribeInfo?.api?.hasKey)
@@ -688,6 +764,7 @@ export default function SettingsPage() {
   return (
     <div className="podwave-root podwave-settings-host" data-pw-theme={theme} style={{ height: 'auto', overflow: 'visible' }}>
       <style>{css}</style>
+      <ConfirmHost />
       <div className="podwave-settings">
         <header className="settings-head">
           <h1>Podwave</h1>
@@ -813,16 +890,25 @@ export default function SettingsPage() {
             </span>
           </div>
 
-          {needsLocalInstall ? (
+          {needsBasicInstall || needsLocalInstall || setupRunning ? (
             <div className="settings-actions">
-              <button className="settings-btn" disabled={setupRunning} onClick={() => startSetup('local')}>
-                {setupRunning ? '正在安装离线能力…' : '一键安装离线能力'}
-              </button>
+              {needsBasicInstall && !setupRunning ? (
+                <button type="button" className="settings-btn" disabled={setupConfirming} onClick={() => startSetup('basic')}>
+                  仅安装 ffmpeg / ffprobe
+                </button>
+              ) : null}
+              {needsLocalInstall && !setupRunning ? (
+                <button type="button" className="settings-btn" disabled={setupConfirming} onClick={() => startSetup('local')}>
+                  一键安装离线能力
+                </button>
+              ) : null}
               {setupRunning ? (
-                <button className="settings-btn ghost" onClick={cancelSetupJob}>取消</button>
+                <button type="button" className="settings-btn ghost" onClick={cancelSetupJob}>取消安装</button>
               ) : (
                 <span className="settings-status">
-                  {setupPlan?.totalBytes ? `约需下载 ${fmtBytes(setupPlan.totalBytes)}` : '安装 Python 运行环境与推荐本地模型'}
+                  {needsLocalInstall
+                    ? `离线安装：${(setupPlan?.mode === 'local' && setupEstimate(setupPlan)) || '安装 Python 运行环境与推荐本地模型'}`
+                    : `${basicTools.detail}，不下载离线模型`}
                 </span>
               )}
             </div>
@@ -1421,7 +1507,7 @@ export default function SettingsPage() {
                       }}
                     >
                       <option value="auto">自动（优先系统音频）</option>
-                      <option value="tap">仅系统音频（macOS 14.2+）</option>
+                      <option value="tap" disabled={!liveTapOk}>仅系统音频（macOS 14.2+）</option>
                       <option value="browser">虚拟声卡 / 麦克风（BlackHole / VB-Cable）</option>
                     </select>
                   </label>
@@ -1459,18 +1545,13 @@ export default function SettingsPage() {
                     </p>
                     <ul className="setup-components">
                       {(setup.components || []).map((item) => (
-                        <li key={item.id} className={item.ready ? 'setup-component ready' : 'setup-component'}>
-                          <span className="setup-dot" />
-                          <span className="setup-component-label">{item.label}</span>
-                          <span className="setup-component-detail">{item.detail}</span>
-                          {!item.ready && item.bytes ? <span className="setup-component-size">{fmtBytes(item.bytes)}</span> : null}
-                        </li>
+                        <SetupCheck key={item.id} ok={item.ready} optional={!item.required} label={item.label} detail={item.detail} bytes={item.bytes} />
                       ))}
                     </ul>
                     <div className="settings-fields">
                       <label className="field-row">
                         <span>下载线路</span>
-                        <select value={setupSource} onChange={(event) => setSetupSource(event.target.value)}>
+                        <select value={setupSource} disabled={setupRunning || setupConfirming} onChange={(event) => setSetupSource(event.target.value)}>
                           <option value="auto">自动测速</option>
                           <option value="intl">国际（Hugging Face / GitHub）</option>
                           <option value="cn">国内镜像（hf-mirror / ModelScope）</option>
@@ -1478,10 +1559,15 @@ export default function SettingsPage() {
                       </label>
                     </div>
                     <div className="settings-actions">
-                      <button type="button" className="settings-btn" disabled={setupRunning} onClick={() => startSetup('local')}>
+                      {needsBasicInstall ? (
+                        <button type="button" className="settings-btn" disabled={setupRunning || setupConfirming} onClick={() => startSetup('basic')}>
+                          仅安装 ffmpeg / ffprobe
+                        </button>
+                      ) : null}
+                      <button type="button" className="settings-btn" disabled={setupRunning || setupConfirming} onClick={() => startSetup('local')}>
                         {setupRunning ? '安装中…' : '安装/补齐离线模型'}
                       </button>
-                      <button type="button" className="settings-btn ghost" disabled={verifyBusy} onClick={runVerify}>
+                      <button type="button" className="settings-btn ghost" disabled={verifyBusy || setupRunning || setupConfirming} onClick={runVerify}>
                         {verifyBusy ? '检查中…' : '检查安装'}
                       </button>
                       <button type="button" className="settings-btn ghost" onClick={copyDiagnose}>复制诊断信息</button>
@@ -1489,11 +1575,7 @@ export default function SettingsPage() {
                     {verifyResult ? (
                       <ul className="setup-components" style={{ marginTop: 10 }}>
                         {verifyResult.checks.map((check) => (
-                          <li key={check.id} className={check.ok ? 'setup-component ready' : 'setup-component'}>
-                            <span className="setup-dot" />
-                            <span className="setup-component-label">{check.label}</span>
-                            <span className="setup-component-detail">{check.detail}</span>
-                          </li>
+                          <SetupCheck key={check.id} {...check} />
                         ))}
                       </ul>
                     ) : null}

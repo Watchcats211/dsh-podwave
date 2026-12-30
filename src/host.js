@@ -3,10 +3,11 @@
 import fs from 'node:fs'
 import http from 'node:http'
 import crypto from 'node:crypto'
-import { copyFile, mkdir, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { DATA_DIR, COVERS_DIR, TAG_COLOR_IDS } from './state.js'
@@ -52,7 +53,9 @@ import {
   clearXyzCache,
 } from './xyz.js'
 import {
+  AUDIO_EXTENSIONS,
   addFolder,
+  containsPath,
   displayPath,
   expandHome,
   forgetEpisode,
@@ -95,7 +98,6 @@ import { captionWindowState, closeCaptionWindow, onCaptionWindowEvent, openCapti
 import { startTap, stopTap, tapState, tapSupport } from './live-tap.js'
 import {
   deleteLiveHistory,
-  getLiveSession,
   listLiveHistory,
   LIVE_DIR,
   liveReady,
@@ -137,37 +139,51 @@ const PKG_VERSION = (() => {
 })()
 
 const IMPORTS_DIR = path.join(DATA_DIR, 'imports')
+const BATCH_NAME = /^drop-\d{13}(?:-(?:\d+|[a-zA-Z0-9]{6}))?$/
+const pendingImports = new Map()
 
-function importOrphans() {
-  let entries = []
-  try {
-    entries = fs.readdirSync(IMPORTS_DIR, { withFileTypes: true }).filter((entry) => entry.isDirectory())
-  } catch {
-    return { batches: [], bytes: 0 }
+// 浏览器传完最后一个文件后才调用 /folders。老文件的计时器不能提前释放整个批次。
+function reserveImport(dir) {
+  const pending = pendingImports.get(dir) || { count: 0, timer: null }
+  clearTimeout(pending.timer)
+  pending.count++
+  pendingImports.set(dir, pending)
+  return (grace = 0) => {
+    if (--pending.count) return
+    if (!grace) return pendingImports.delete(dir)
+    pending.timer = setTimeout(() => pendingImports.delete(dir), grace)
+    pending.timer.unref?.()
   }
-  const referenced = new Set(getState().folders || [])
+}
+
+function inUse(dir, real) {
+  // addFolder 存的是真实路径，数据目录自身可能是联接；也要保护挂载的上层和子目录。
+  return pendingImports.has(dir) || getState().folders.some((folder) =>
+    containsPath(folder, real) || containsPath(real, folder) || containsPath(folder, dir) || containsPath(dir, folder))
+}
+
+function isImportedAudio(file) {
+  return file.isFile() && AUDIO_EXTENSIONS.has(path.extname(file.name).toLowerCase())
+}
+
+async function importOrphans() {
+  const entries = await readdir(IMPORTS_DIR, { withFileTypes: true }).catch(() => [])
   const batches = []
   let bytes = 0
   for (const entry of entries) {
+    // 只清理由插件创建的平铺批次，不沿目录联接递归，也不碰用户另放的目录。
+    if (!entry.isDirectory() || !BATCH_NAME.test(entry.name)) continue
     const dir = path.join(IMPORTS_DIR, entry.name)
-    if (referenced.has(dir)) continue
-    let size = 0
-    const walk = (target) => {
-      let info
-      try {
-        info = fs.statSync(target)
-      } catch {
-        return
-      }
-      if (info.isDirectory()) {
-        for (const name of fs.readdirSync(target)) walk(path.join(target, name))
-      } else {
-        size += info.size
-      }
-    }
-    walk(dir)
-    bytes += size
-    batches.push({ name: entry.name, path: dir, bytes: size })
+    try {
+      const real = await realpath(dir)
+      if (inUse(dir, real)) continue
+      const files = await readdir(dir, { withFileTypes: true })
+      if (!files.every(isImportedAudio)) continue
+      let size = 0
+      for (const file of files) size += (await lstat(path.join(dir, file.name))).size
+      bytes += size
+      batches.push({ name: entry.name, path: dir, bytes: size })
+    } catch { /* 无法确认状态就不清理 */ }
   }
   return { batches, bytes }
 }
@@ -200,6 +216,7 @@ const MIME = {
 }
 
 let booted = null
+let activeHost = null
 
 // ── 文件夹监听：fs.watch 优先，2 秒防抖；不可用时退回 60 秒轮询 ──
 const watchers = new Map()
@@ -210,31 +227,54 @@ function scheduleRescan() {
   if (rescanTimer) clearTimeout(rescanTimer)
   rescanTimer = setTimeout(() => {
     rescanTimer = null
+    // 大目录扫描可能超过防抖间隔；不能把新文件事件合并到已经读过该目录的扫描里。
+    if (getScanState().running) return scheduleRescan()
     scanLibrary().catch((error) => console.error('[dsh-podwave] watch scan failed:', error.message))
   }, 2000)
   if (rescanTimer.unref) rescanTimer.unref()
 }
 
-export function refreshWatchers() {
-  for (const watcher of watchers.values()) {
-    try { watcher.close() } catch { /* ignore */ }
-  }
-  watchers.clear()
-  for (const folder of getState().folders) {
-    try {
-      const watcher = fs.watch(folder, { recursive: true }, () => scheduleRescan())
-      watcher.on('error', () => {})
-      if (watcher.unref) watcher.unref()
-      watchers.set(folder, watcher)
-    } catch { /* fs.watch 在部分平台或网络盘不可用 */ }
-  }
-  if (watchers.size === 0 && !watchPollTimer) {
-    watchPollTimer = setInterval(() => { scanLibrary().catch(() => {}) }, 60000)
-    if (watchPollTimer.unref) watchPollTimer.unref()
-  } else if (watchers.size > 0 && watchPollTimer) {
+function syncWatchPolling() {
+  const missing = getState().folders.some((folder) => !watchers.has(folder))
+  if (missing && !watchPollTimer) {
+    watchPollTimer = setInterval(() => {
+      refreshWatchers() // 移动盘重新接入后恢复实时监听
+      if (getScanState().running) return scheduleRescan()
+      scanLibrary().catch(() => {})
+    }, 60000)
+    watchPollTimer.unref?.()
+  } else if (!missing && watchPollTimer) {
     clearInterval(watchPollTimer)
     watchPollTimer = null
   }
+}
+
+function unwatch(folder) {
+  const watcher = watchers.get(folder)
+  watchers.delete(folder)
+  try { watcher.close() } catch { /* already closed */ }
+}
+
+export function refreshWatchers() {
+  const folders = new Set(getState().folders)
+  if (!folders.size) return closeWatchers()
+  for (const folder of watchers.keys()) if (!folders.has(folder)) unwatch(folder)
+  for (const folder of folders) {
+    if (watchers.has(folder)) continue
+    try {
+      const watcher = fs.watch(folder, { recursive: true }, () => {
+        if (watchers.get(folder) === watcher) scheduleRescan()
+      })
+      watcher.on('error', () => {
+        if (watchers.get(folder) !== watcher) return
+        unwatch(folder)
+        syncWatchPolling()
+      })
+      watcher.unref?.()
+      watchers.set(folder, watcher)
+    } catch { /* fs.watch 在部分平台或网络盘不可用 */ }
+  }
+  syncWatchPolling()
 }
 
 export function watcherStatus() {
@@ -242,12 +282,16 @@ export function watcherStatus() {
 }
 
 export function closeWatchers() {
-  for (const watcher of watchers.values()) {
-    try { watcher.close() } catch { /* ignore */ }
-  }
-  watchers.clear()
+  for (const folder of watchers.keys()) unwatch(folder)
   if (watchPollTimer) { clearInterval(watchPollTimer); watchPollTimer = null }
   if (rescanTimer) { clearTimeout(rescanTimer); rescanTimer = null }
+}
+
+function rescanFolders(host) {
+  // 先监听再扫描，避免扫描完成前的变动被漏掉，也不让旧实例卸载后重建监听。
+  if (activeHost !== host) return
+  refreshWatchers()
+  scanLibrary().catch((error) => console.error('[dsh-podwave] scan failed:', error.message))
 }
 
 function boot() {
@@ -257,11 +301,6 @@ function boot() {
       loadXyz()
       await sweepWorkDirs().catch(() => {})
       await migrateAllTranscripts().catch((error) => console.error('[dsh-podwave] transcript migration failed:', error.message))
-      if (getState().folders.length) {
-        scanLibrary()
-          .then(() => refreshWatchers())
-          .catch((error) => console.error('[dsh-podwave] initial scan failed:', error.message))
-      }
     })().catch((error) => {
       booted = null
       throw error
@@ -345,6 +384,7 @@ async function sendFile(req, res, file, cacheControl = 'private, max-age=3600') 
   res.setHeader('x-content-type-options', 'nosniff')
 
   const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '')
+  let slice
   if (range && (range[1] || range[2])) {
     const start = range[1] ? Number(range[1]) : Math.max(0, info.size - Number(range[2]))
     const end = range[1] && range[2] ? Math.min(Number(range[2]), info.size - 1) : info.size - 1
@@ -356,28 +396,22 @@ async function sendFile(req, res, file, cacheControl = 'private, max-age=3600') 
     res.statusCode = 206
     res.setHeader('content-range', `bytes ${start}-${end}/${info.size}`)
     res.setHeader('content-length', end - start + 1)
-    return createReadStream(file, { start, end }).pipe(res)
+    slice = { start, end }
+  } else {
+    res.statusCode = 200
+    res.setHeader('content-length', info.size)
   }
-
-  res.statusCode = 200
-  res.setHeader('content-length', info.size)
   if (req.method === 'HEAD') return res.end()
-  return createReadStream(file).pipe(res)
+  // 拖动进度条会取消上一个请求；移动盘也可能在 stat 后断开。两端一起释放。
+  await pipeline(createReadStream(file, slice), res).catch(() => res.destroy())
 }
 
 // 桌面端页面是 dsh-app:// 自定义 scheme，媒体经它代理时可能拿不到 Range，
 // 导致 audio.currentTime 赋值被忽略（拖了回起点）。这里另起一个只监听回环的
 // 小 HTTP 服务专门提供音频/封面，路径带随机密钥，浏览器可用 Range 正常拖动。
-let mediaBase = ''
-let mediaServer = null
-let mediaReadyResolve = null
-const mediaReady = new Promise((resolve) => {
-  mediaReadyResolve = resolve
-})
-
 function startMediaServer() {
   const secret = crypto.randomBytes(16).toString('hex')
-  mediaServer = http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     try {
       const prefix = `/m/${secret}/`
       const url = new URL(req.url || '/', 'http://127.0.0.1')
@@ -427,21 +461,32 @@ function startMediaServer() {
       res.end()
     }
   })
-  mediaServer.on('error', (error) => console.error('[podwave-media]', error.message))
-  mediaServer.listen(0, '127.0.0.1', () => {
-    const { port } = mediaServer.address()
-    mediaBase = `http://127.0.0.1:${port}/m/${secret}`
-    mediaReadyResolve()
+  const ready = new Promise((resolve) => {
+    server.on('error', (error) => {
+      console.error('[podwave-media]', error.message)
+      resolve('') // 监听失败时仍可使用宿主同源媒体接口，不挂住健康检查。
+    })
+    server.listen(0, '127.0.0.1', () => {
+      resolve(`http://127.0.0.1:${server.address().port}/m/${secret}`)
+    })
   })
-  mediaServer.unref()
-  return mediaServer
+  server.unref()
+  return { ready, close: () => ready.then(() => server.close()) }
 }
 
 function safeName(name) {
   return String(name || 'audio')
-    .replace(/[\\/\u0000-\u001f]/g, '_')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
     .replace(/^\.+/, '_')
-    .slice(0, 180) || 'audio'
+    .replace(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?=\.|$)/i, '_$1')
+}
+
+async function openExternal(target) {
+  // 直接交给系统，含空格的路径和含 & 的链接都只传一个参数，不经过 cmd。
+  const command = isWindows ? 'explorer.exe' : isMac ? 'open' : 'xdg-open'
+  const child = spawn(command, [target], { detached: true, stdio: 'ignore', windowsHide: true })
+  await once(child, 'spawn') // ENOENT 等异步错误交还给对应路由
+  child.unref()
 }
 
 function pickFolderDialog() {
@@ -473,7 +518,7 @@ function pickFolderDialog() {
     return Promise.resolve({ error: '当前系统没有可用的文件夹选择器，请手动输入路径' })
   }
   return new Promise((resolve) => {
-    execFile(command, args, { timeout: 180000 }, (error, stdout) => {
+    execFile(command, args, { timeout: 180000, windowsHide: true }, (error, stdout) => {
       if (error) {
         const message = String(error.stderr || error.message || '')
         if (/canceled|cancelled|-128|exit code 1/i.test(message)) return resolve({ canceled: true })
@@ -487,10 +532,10 @@ function pickFolderDialog() {
 }
 
 async function addFolderByPath(rawPath) {
-  const folder = await addFolder(rawPath)
+  const folder = await addFolder(rawPath, { expanded: true })
+  if (getState().folders.includes(folder)) return false
   addFolderState(folder)
-  scanLibrary().catch((error) => console.error('[dsh-podwave] scan failed:', error.message))
-  return folder
+  return true
 }
 
 async function resolveMountedFolder(rawPath) {
@@ -546,7 +591,13 @@ function annotateXyzEpisodes(list) {
   })
 }
 
-async function route(ctx, req, res) {
+// 旧页面的迟到请求不能写入或结束下一次实时字幕。未指定 id 的查询仍可用于恢复。
+function currentLiveSession(id) {
+  const session = openLiveSession()
+  return id == null || id === session?.id ? session : null
+}
+
+async function route(ctx, req, res, host) {
   const url = new URL(req.url || '/', 'http://local')
   const routePath = url.pathname.replace(/^\/podwave\/?/, '')
   const method = req.method || 'GET'
@@ -565,7 +616,7 @@ async function route(ctx, req, res) {
   }
 
   if (routePath === 'api/setup/diagnose' && method === 'GET') {
-    const { detectPlatform, recommendEngine, ffmpegPath, venvPython } = await import('./platform.js')
+    const { detectPlatform, recommendEngine, ffmpegPath, ffprobePath, venvPython } = await import('./platform.js')
     const platform = detectPlatform()
     let components = null
     try {
@@ -582,6 +633,7 @@ async function route(ctx, req, res) {
       paths: {
         data: DATA_DIR,
         ffmpeg: ffmpegPath(),
+        ffprobe: ffprobePath(),
         python: venvPython(),
         llama: llamaBinary(platform),
       },
@@ -605,7 +657,7 @@ async function route(ctx, req, res) {
     return json(res, 200, await checkUpdate({ force: url.searchParams.get('force') === '1' }))
   }
   if ((method === 'GET' || method === 'HEAD') && routePath === 'api/health') {
-    await mediaReady
+    const mediaBase = await host.ready
     return json(res, 200, { ok: true, app: 'podwave', version: PKG_VERSION, mediaBase, transcribe: runtimeInfo(), diarize: diarizeInfo(), translate: publicConfig() })
   }
   if (method === 'GET' && routePath === 'api/dsh/models') {
@@ -675,7 +727,7 @@ async function route(ctx, req, res) {
     const roots = [...(state.folders || [])].sort((a, b) => b.length - a.length)
     const rootOf = new Map()
     for (const { id, file } of getEpisodePaths()) {
-      const root = roots.find((folder) => file === folder || file.startsWith(folder.endsWith(path.sep) ? folder : `${folder}${path.sep}`))
+      const root = roots.find(folder => containsPath(folder, file))
       if (root) rootOf.set(id, root)
     }
     return json(res, 200, {
@@ -689,7 +741,7 @@ async function route(ctx, req, res) {
             translations: badge?.translations || [],
             partialTranscript: Boolean(badge?.partial),
             favorite: favorites.has(episode.id),
-            root: rootOf.get(episode.id) || null,
+            root: rootOf.get(episode.id) || episode.root || null,
           }
         })
         .sort((a, b) => (b.mtime || 0) - (a.mtime || 0)),
@@ -720,11 +772,8 @@ async function route(ctx, req, res) {
       }
       url = parsed.toString()
     }
-    const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open'
-    const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url]
     try {
-      const { spawn } = await import('node:child_process')
-      spawn(command, args, { detached: true, stdio: 'ignore' }).unref()
+      await openExternal(url)
     } catch {
       return json(res, 500, { error: '无法打开浏览器' })
     }
@@ -809,18 +858,14 @@ async function route(ctx, req, res) {
   if (method === 'POST' && routePath === 'api/live/open-privacy') {
     if (process.platform !== 'darwin') return json(res, 400, { ok: false, error: '仅支持 macOS' })
     try {
-      const { spawn } = await import('node:child_process')
-      spawn('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture'], {
-        detached: true,
-        stdio: 'ignore',
-      }).unref()
+      await openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture')
       return json(res, 200, { ok: true })
     } catch {
       return json(res, 500, { ok: false, error: '无法打开系统设置' })
     }
   }
   if (method === 'POST' && routePath === 'api/scan') {
-    scanLibrary().catch((error) => console.error('[dsh-podwave] scan failed:', error.message))
+    rescanFolders(host)
     return json(res, 200, { scan: getScanState() })
   }
 
@@ -834,15 +879,23 @@ async function route(ctx, req, res) {
   if (routePath === 'api/import/upload') {
     if (method !== 'POST') return json(res, 405, { error: 'Method not allowed' })
     const name = safeName(url.searchParams.get('name'))
-    const batch = safeName(url.searchParams.get('batch')) || `drop-${Date.now()}`
+    if (!AUDIO_EXTENSIONS.has(path.extname(name).toLowerCase())) return json(res, 400, { error: '不支持的音频格式' })
+    const batch = url.searchParams.get('batch') || `drop-${Date.now()}`
+    if (!BATCH_NAME.test(batch)) return json(res, 400, { error: '导入批次无效' })
     const dir = path.join(IMPORTS_DIR, batch)
-    await mkdir(dir, { recursive: true })
-    let file = path.join(dir, name)
-    let counter = 1
-    while (fs.existsSync(file)) file = path.join(dir, `${counter++}-${name}`)
-    await pipeline(req, createWriteStream(file))
-    const size = (await stat(file)).size
-    return json(res, 200, { folder: dir, file, size })
+    const release = reserveImport(dir)
+    try {
+      await mkdir(dir, { recursive: true })
+      if (!(await lstat(dir)).isDirectory()) return json(res, 400, { error: '导入目录无效' })
+      let file = path.join(dir, name)
+      let counter = 1
+      while (fs.existsSync(file)) file = path.join(dir, `${counter++}-${name}`)
+      await pipeline(req, createWriteStream(file, { flags: 'wx' }))
+      const size = (await stat(file)).size
+      return json(res, 200, { folder: dir, file, size })
+    } finally {
+      release(60000)
+    }
   }
 
   if (routePath === 'api/import/paths') {
@@ -851,14 +904,17 @@ async function route(ctx, req, res) {
     const inputs = Array.isArray(body?.paths) ? body.paths : []
     const mode = (getSection('import') || {}).mode === 'reference' ? 'reference' : 'copy'
     const library = getEpisodePaths()
-    const existing = new Map(library.map((episode) => [episode.file, episode.id]))
+    const existing = new Set(library.map((episode) => episode.file))
     const signatures = new Set(library.map((episode) => `${path.basename(episode.file)}:${episode.size || 0}`))
     const skipped = []
     let added = 0
     let copied = 0
     for (const input of inputs) {
-      const target = expandHome(String(input || ''))
-      if (!target) continue
+      const target = typeof input === 'string' ? expandHome(input) : ''
+      if (!target) {
+        skipped.push({ path: String(input || ''), reason: 'invalid-path' })
+        continue
+      }
       let info
       try {
         info = await stat(target)
@@ -868,8 +924,12 @@ async function route(ctx, req, res) {
       }
       try {
         if (info.isDirectory()) {
-          await addFolderByPath(target)
-          added++
+          if (await addFolderByPath(target)) added++
+          else skipped.push({ path: target, reason: 'duplicate' })
+          continue
+        }
+        if (!info.isFile() || !AUDIO_EXTENSIONS.has(path.extname(target).toLowerCase())) {
+          skipped.push({ path: target, reason: 'unsupported' })
           continue
         }
         const resolved = await realpath(target).catch(() => target)
@@ -877,22 +937,26 @@ async function route(ctx, req, res) {
           skipped.push({ path: target, reason: 'duplicate' })
           continue
         }
-        signatures.add(`${path.basename(target)}:${info.size || 0}`)
         if (mode === 'reference') {
           await addFolderByPath(path.dirname(target))
           added++
         } else {
-          const batch = `drop-${Date.now()}-${copied}`
-          const dir = path.join(IMPORTS_DIR, batch)
-          await mkdir(dir, { recursive: true })
-          await copyFile(target, path.join(dir, path.basename(target)))
-          await addFolderByPath(dir)
-          copied++
+          await mkdir(IMPORTS_DIR, { recursive: true })
+          const dir = await mkdtemp(path.join(IMPORTS_DIR, `drop-${Date.now()}-`))
+          const release = reserveImport(dir)
+          try {
+            await copyFile(target, path.join(dir, path.basename(target)))
+            await addFolderByPath(dir)
+            copied++
+          } finally { release() }
         }
+        existing.add(resolved)
+        signatures.add(`${path.basename(target)}:${info.size || 0}`)
       } catch (error) {
-        if (error.status !== 409) skipped.push({ path: target, reason: error.message })
+        skipped.push({ path: target, reason: error.status === 409 ? 'overlap' : error.message })
       }
     }
+    if (added || copied) rescanFolders(host)
     return json(res, 200, { added: added + copied, copied, skipped, mode, folders: getState().folders })
   }
 
@@ -965,7 +1029,7 @@ async function route(ctx, req, res) {
   if (routePath === 'api/import/settings') {
     if (method === 'GET') {
       const config = getSection('import') || {}
-      const { batches, bytes } = importOrphans()
+      const { batches, bytes } = await importOrphans()
       return json(res, 200, { mode: config.mode === 'reference' ? 'reference' : 'copy', orphans: batches.length, orphanBytes: bytes })
     }
     if (method === 'PUT') {
@@ -978,11 +1042,22 @@ async function route(ctx, req, res) {
   }
 
   if (routePath === 'api/imports/orphans') {
-    if (method === 'GET') return json(res, 200, importOrphans())
+    if (method === 'GET') return json(res, 200, await importOrphans())
     if (method === 'DELETE') {
-      const { batches } = importOrphans()
-      for (const batch of batches) await rm(batch.path, { recursive: true, force: true }).catch(() => {})
-      return json(res, 200, { removed: batches.length })
+      const { batches } = await importOrphans()
+      let removed = 0
+      for (const batch of batches) {
+        // 再检查一次，只删平铺音频。扫描后新出现的目录、文档或联接不能被递归删除。
+        if (!(await lstat(batch.path)).isDirectory()) continue
+        const files = await readdir(batch.path, { withFileTypes: true })
+        if (!files.every(isImportedAudio)) continue
+        const real = await realpath(batch.path).catch(() => null)
+        if (!real || inUse(batch.path, real)) continue
+        for (const file of files) await unlink(path.join(batch.path, file.name))
+        await rmdir(batch.path)
+        removed++
+      }
+      return json(res, 200, { removed })
     }
     return json(res, 405, { error: 'Method not allowed' })
   }
@@ -993,8 +1068,8 @@ async function route(ctx, req, res) {
     const folderNames = state.folderNames || {}
     const sortedRoots = [...folders].sort((a, b) => b.length - a.length)
     const counts = new Map(folders.map((f) => [f, 0]))
-    for (const { file } of getEpisodePaths()) {
-      const root = sortedRoots.find((folder) => file === folder || file.startsWith(folder.endsWith(path.sep) ? folder : `${folder}${path.sep}`))
+    for (const { id, file } of getEpisodePaths()) {
+      const root = sortedRoots.find(folder => containsPath(folder, file)) || getEpisode(id)?.root
       if (root) counts.set(root, (counts.get(root) || 0) + 1)
     }
     const suggestions = await suggestFolders()
@@ -1020,9 +1095,7 @@ async function route(ctx, req, res) {
       const body = await readJson(req)
       const folder = await addFolder(body?.path)
       addFolderState(folder)
-      scanLibrary()
-        .then(() => refreshWatchers())
-        .catch((error) => console.error('[dsh-podwave] scan failed:', error.message))
+      rescanFolders(host)
       const state = getState()
       return json(res, 200, {
         folder,
@@ -1088,9 +1161,7 @@ async function route(ctx, req, res) {
       const removed = forgetEpisodesUnder(target)
       removeProgressFor((id) => removed.has(id))
       removeFolderState(target)
-      scanLibrary()
-        .then(() => refreshWatchers())
-        .catch((error) => console.error('[dsh-podwave] scan failed:', error.message))
+      rescanFolders(host)
       const state = getState()
       return json(res, 200, {
         folders: next,
@@ -1494,13 +1565,7 @@ async function route(ctx, req, res) {
     const dir = modelsDir()
     try {
       fs.mkdirSync(dir, { recursive: true })
-    } catch {
-      /* 打不开目录时下面会报错 */
-    }
-    const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open'
-    try {
-      const { spawn } = await import('node:child_process')
-      spawn(command, [dir], { detached: true, stdio: 'ignore' }).unref()
+      await openExternal(dir)
     } catch {
       return json(res, 500, { error: '无法打开文件管理器' })
     }
@@ -1563,9 +1628,7 @@ async function route(ctx, req, res) {
   if (method === 'POST' && routePath === 'api/history/open') {
     try {
       fs.mkdirSync(TRANSCRIPTS_DIR, { recursive: true })
-      const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open'
-      const { spawn } = await import('node:child_process')
-      spawn(command, [TRANSCRIPTS_DIR], { detached: true, stdio: 'ignore' }).unref()
+      await openExternal(TRANSCRIPTS_DIR)
     } catch {
       return json(res, 500, { error: '无法打开文件夹' })
     }
@@ -1817,17 +1880,17 @@ async function route(ctx, req, res) {
     if (!ready.ready) {
       return json(res, 400, { error: ready.error })
     }
-    // 同一时刻只跑一路：两路音频抢同一个覆盖层没有意义，直接把现有会话交回去。
-    const existing = publicLiveSession(openLiveSession())
-    if (existing) return json(res, 200, { session: existing })
+    // 读完请求再检查，避免两个窗口同时启动时都认为没有会话。
     const body = await readJson(req).catch(() => ({}))
+    const existing = publicLiveSession(openLiveSession())
+    if (existing) return json(res, 200, { existing: true, session: existing })
     const target = String(body?.target || (getSection('translate') || {}).target || 'zh')
     const displayMode = String(body?.displayMode || (getSection('live') || {}).displayMode || 'bilingual')
     return json(res, 200, { session: publicLiveSession(startLiveSession({ target, displayMode })) })
   }
 
   if (routePath === 'api/live/segment' && method === 'POST') {
-    const session = getLiveSession(url.searchParams.get('session') || '') || openLiveSession()
+    const session = currentLiveSession(url.searchParams.get('session'))
     if (!session) return json(res, 409, { error: '实时字幕还没开始' })
     const wav = await readBinary(req, 12 * 1024 * 1024, '这段音频太大')
     const start = Number(url.searchParams.get('start')) || 0
@@ -1838,12 +1901,13 @@ async function route(ctx, req, res) {
 
   if (routePath === 'api/live/stop' && method === 'POST') {
     const body = await readJson(req).catch(() => ({}))
+    const session = openLiveSession()
+    if (session && body?.session !== session.id) return json(res, 409, { error: '实时字幕会话已变化，请刷新' })
     stopTap()
-    const session = getLiveSession(body?.session || '') || openLiveSession()
     const result = session
       ? await stopLiveSession(session, { save: body?.save === true })
       : { ok: true, count: 0, saved: false }
-    closeCaptionWindow()
+    if (!openLiveSession()) closeCaptionWindow()
     return json(res, 200, result)
   }
 
@@ -1856,10 +1920,12 @@ async function route(ctx, req, res) {
       const ready = liveReady()
       if (!ready.ready) return json(res, 400, { ok: false, error: ready.error })
       const existing = openLiveSession()
+      if (existing) return json(res, 200, { ok: true, existing: true, session: publicLiveSession(existing), ...tapState() })
       const displayMode = String(body?.displayMode || (getSection('live') || {}).displayMode || 'bilingual')
-      const session = existing || startLiveSession({ target: String(body?.target || (getSection('translate') || {}).target || 'zh'), displayMode })
+      const session = startLiveSession({ target: String(body?.target || (getSection('translate') || {}).target || 'zh'), displayMode })
       const targetChunkMs = Number(body?.chunkMs) || 200
       const pushLatestLines = (all) => {
+        if (session.closed) return
         const last = all[all.length - 1]
         const prev = all[all.length - 2]
         if (!last) return
@@ -1906,6 +1972,7 @@ async function route(ctx, req, res) {
                 pushLatestLines(session.lines)
               })
               .catch((error) => {
+                if (session.closed) return
                 session.lastError = error?.message || String(error)
                 pushCaption({ hint: session.lastError })
               })
@@ -1913,20 +1980,21 @@ async function route(ctx, req, res) {
         })
         return json(res, 200, { ok: true, session: publicLiveSession(session), ...started })
       } catch (error) {
-        return json(res, 200, { ok: false, error: error.message || String(error), session: publicLiveSession(existing) })
+        if (openLiveSession() === session) await stopLiveSession(session)
+        return json(res, 200, { ok: false, error: error.message || String(error), session: null })
       }
     }
     if (action === 'stop') {
+      const session = currentLiveSession(body?.session)
+      if (!session && openLiveSession()) return json(res, 409, { error: '实时字幕会话已变化，请刷新' })
       stopTap()
       // keep=true：只停采集、不结束会话。前端要用它在「停止」之后问一句「保存吗」。
       if (body?.keep === true) {
-        const kept = getLiveSession(body?.session || '') || openLiveSession()
-        return json(res, 200, { ok: true, kept: true, session: publicLiveSession(kept) })
+        return json(res, 200, { ok: true, kept: true, session: publicLiveSession(session) })
       }
-      const session = getLiveSession(body?.session || '') || openLiveSession()
       let result = null
       if (session) result = await stopLiveSession(session, { save: body?.save === true })
-      closeCaptionWindow()
+      if (!openLiveSession()) closeCaptionWindow()
       return json(res, 200, { ok: true, ...(result || {}) })
     }
     return json(res, 400, { ok: false, error: '未知操作' })
@@ -1934,10 +2002,12 @@ async function route(ctx, req, res) {
 
   if (routePath === 'api/live/lines' && method === 'GET') {
     const windowOpen = captionWindowState().open
-    const session = getLiveSession(url.searchParams.get('session') || '') || openLiveSession()
+    const session = currentLiveSession(url.searchParams.get('session'))
     if (!session) return json(res, 200, { lines: [], recent: [], count: 0, alive: false, windowOpen, draft: '', lastError: null, ...tapState() })
     const since = Number(url.searchParams.get('since')) || 0
     return json(res, 200, {
+      session: publicLiveSession(session),
+      saveOnStop: getSection('live')?.saveOnStop !== false,
       lines: session.lines.filter((line) => line.id > since),
       // recent 让前端能拿到刚补齐译文的最近几句（即使 id 已经小于等于 since）。
       recent: session.lines.slice(-4),
@@ -1959,6 +2029,7 @@ async function route(ctx, req, res) {
     if (method === 'GET') return json(res, 200, captionWindowState())
     if (method === 'POST') {
       const body = await readJson(req).catch(() => ({}))
+      if (body?.session != null && !currentLiveSession(body.session)) return json(res, 409, { error: '实时字幕会话已变化，请刷新' })
       const action = String(body?.action || 'open')
       if (action === 'open') {
         const result = await openCaptionWindow()
@@ -2031,19 +2102,27 @@ export default {
         closeCaptionWindow()
       }
     })
-    const ready = boot()
-    startMediaServer()
+    const host = startMediaServer()
+    activeHost = host
+    let ready
+    const ensureReady = () => ready ??= boot().then(() => {
+      if (getState().folders.length) rescanFolders(host)
+    }).catch(error => {
+      ready = null
+      throw error
+    })
+    // 预热失败不能导致未处理的 rejection；下一次请求会重试，失败则拒绝操作。
+    ensureReady().catch(() => {})
     // 翻译默认走 DSH 自己的模型，把 ctx 交给 translate.js 去读 llm / agentDefaultModel。
     setDshContext(ctx)
     ctx.effect(() => trackWorkspaces(ctx), 'dsh-podwave: track workspace')
     ctx.effect(() => () => {
-      if (getDshContext() === ctx) setDshContext(null)
-      closeWatchers()
-      try {
-        mediaServer?.close()
-      } catch {
-        /* ignore */
+      if (activeHost === host) {
+        activeHost = null
+        if (getDshContext() === ctx) setDshContext(null)
+        closeWatchers()
       }
+      return host.close()
     }, 'dsh-podwave: media server')
     ctx.effect(
       () =>
@@ -2060,7 +2139,7 @@ export default {
                 json(res, rejection, { error: '未授权' })
                 return
               }
-              await ready
+              await ensureReady()
               // 还没拿到精确 cwd 时，先用「最近更新的工作区」顶一下。
               if (!getWorkspaceRoot()) rememberWorkspace(ctx)
               if (req.method && req.method !== 'GET' && req.method !== 'HEAD') {
@@ -2070,7 +2149,7 @@ export default {
                   return
                 }
               }
-              await route(ctx, req, res)
+              await route(ctx, req, res, host)
             } catch (error) {
               if (res.headersSent) {
                 res.end()
@@ -2084,6 +2163,7 @@ export default {
       'dsh-podwave: /podwave routes',
     )
     ctx.effect(() => () => {
+      if (activeHost && activeHost !== host) return
       stopAll()
       stopAllTranslations()
       closeLiveSpeakers()

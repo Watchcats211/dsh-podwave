@@ -7,10 +7,10 @@ import { execFile, spawn } from 'node:child_process'
 import { DATA_DIR } from './state.js'
 import { getSection, updateSection } from './config.js'
 import { getJob, upsertJob } from './jobs.js'
-import { CATALOG, FFMPEG_BINARY, LLAMA_BINARY, SOURCE_LABELS, artifactByDir, artifactFor, expectedModels, ffmpegAsset, llamaAsset, platformKey, sourcesFor } from './catalog.js'
+import { CATALOG, FFMPEG_BINARY, LLAMA_BINARY, SOURCE_LABELS, artifactByDir, artifactFor, ffmpegAsset, llamaAsset, platformKey, sourcesFor } from './catalog.js'
 import { modelsDir } from './models.js'
 import { downloadArtifact, extractArchive } from './downloader.js'
-import { detectPlatform, findExecutable, ffmpegPath, ffprobePath, killTree, recommendEngine, venvDir, venvPython, isWindows, isMac } from './platform.js'
+import { detectPlatform, findExecutable, ffmpegPath, ffprobePath, killTree, recommendEngine, venvBin, venvDir, venvPython, isWindows } from './platform.js'
 import { asrProvider } from './asr-api.js'
 
 const RUNTIME_DIR = path.join(DATA_DIR, 'runtime')
@@ -118,7 +118,7 @@ async function ensureUv(platform, source, onProgress) {
 
 function run(cmd, args, { cwd, env, onLine } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(cmd, args, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     if (current) current.child = child
     let out = ''
     const handle = (chunk) => {
@@ -137,14 +137,24 @@ function run(cmd, args, { cwd, env, onLine } = {}) {
   })
 }
 
-export function runtimeReady(platform) {
-  const py = venvPython()
-  if (!fs.existsSync(py)) return false
-  // MOSS 走 transformers + torch，用不到 MLX 的 CLI；反过来 MLX 也不需要 torch。
-  if (recommendEngine(platform).asr === 'moss-transcribe-diarize') {
-    return pythonModule('torch') && pythonModule('transformers') && pythonModule('av') && pythonModule('librosa')
-  }
-  return pythonModule('sherpa_onnx') && (!platform.mlxCapable || (pythonModule('mlx_qwen3_asr') && pythonModule('mlx_lm')))
+// 扫描只查文件，主动检查才真的导入。MLX 转写 CLI 与 MLX 翻译模块各自独立。
+const PYTHON_DEPS = {
+  onnx: { id: 'python-sherpa', label: 'sherpa-onnx', modules: ['sherpa_onnx', 'numpy'] },
+  moss: { id: 'python-moss', label: 'MOSS', modules: ['torch', 'transformers', 'av', 'librosa'] },
+  mlx: { id: 'python-mlx', label: 'MLX 转写', modules: ['mlx_qwen3_asr'], cli: 'mlx-qwen3-asr' },
+  mlxTranslate: { id: 'python-mlx-lm', label: 'MLX 翻译', modules: ['mlx_lm'] },
+}
+
+function pythonDeps({ asr, translate }) {
+  const deps = []
+  if (asr) deps.push(PYTHON_DEPS[asr.engine])
+  if (translate?.engine === 'mlx') deps.push(PYTHON_DEPS.mlxTranslate)
+  return deps
+}
+
+export function runtimeReady(platform, deps = pythonDeps(artifactFor(platform, recommendEngine(platform)))) {
+  return fs.existsSync(venvPython()) && deps.every(({ cli, modules }) =>
+    (!cli || fs.existsSync(venvBin(cli))) && modules.every(pythonModule))
 }
 
 export function llamaBinary(platform) {
@@ -169,6 +179,16 @@ export function llamaBinary(platform) {
     }
   }
   return null
+}
+
+// 与翻译后端一样，实际运行的是 server；只有 CLI 不代表本地翻译可用。
+function llamaServer(platform) {
+  const override = process.env.PODWAVE_LLAMA_SERVER
+  if (override && fs.existsSync(override)) return override
+  const cli = llamaBinary(platform)
+  if (!cli) return null
+  const server = path.join(path.dirname(cli), isWindows ? 'llama-server.exe' : 'llama-server')
+  return fs.existsSync(server) ? server : null
 }
 
 export function modelState(artifact, root = modelsDir()) {
@@ -206,100 +226,112 @@ function runCapture(cmd, args, timeout = 15000) {
   })
 }
 
-export async function verify() {
-  const platform = detectPlatform()
-  const engine = recommendEngine(platform)
-  const artifacts = artifactFor(platform, engine)
-  const checks = []
-  // 云端转写的用户根本不需要 python 运行时和本地模型：这些检查项标成 optional，
-  // 缺了不算「检查没过」，只在列表里显示成灰色，免得用户以为装坏了。
-  const cloudAsr = asrProvider() === 'api'
-  const cloudTranslate = String(getSection('translate')?.provider || 'api') !== 'local'
+// 两个工具随同一包安装。PATH 里只有其中一个时，仍要补齐另一半。
+function mediaTools(platform) {
+  const paths = { ffmpeg: ffmpegPath(), ffprobe: ffprobePath() }
+  const missing = Object.keys(paths).filter((name) => !paths[name])
+  const asset = ffmpegAsset(platform)
+  const brew = missing.length && platform.os === 'darwin' ? findExecutable('brew', ['/opt/homebrew/bin', '/usr/local/bin']) : null
+  const manual = missing.length && !asset && !brew
+    ? `缺少 ${missing.join(' / ')}；${platform.os === 'darwin' ? '请安装 Homebrew 或' : '请'}手动安装 ffmpeg 和 ffprobe 并加入 PATH`
+    : ''
+  return { paths, missing, asset, brew, manual }
+}
 
-  const ffmpeg = ffmpegPath()
-  checks.push({ id: 'ffmpeg', label: 'ffmpeg 已找到', ok: Boolean(ffmpeg), detail: ffmpeg || '未找到' })
-  if (ffmpeg) {
-    const result = await runCapture(ffmpeg, ['-version'])
-    checks.push({ id: 'ffmpeg-run', label: 'ffmpeg 可执行', ok: result.ok, detail: result.detail })
+// 自检跟随用户实际选择；一键安装仍按硬件推荐。未知或跨平台配置必须报错，不能
+// 因为推荐模型恰好已经安装而亮绿，也不能把未校验的配置字符串当文件路径。
+function inspectionProfile(platform, engine) {
+  const recommended = artifactFor(platform, engine)
+  const artifacts = { ...recommended }
+  const config = getSection('models') || {}
+  const required = {
+    asr: asrProvider() === 'local',
+    translate: getSection('translate')?.provider === 'local',
+    diarization: false,
   }
-  const ffprobe = ffprobePath()
-  checks.push({ id: 'ffprobe', label: 'ffprobe 已找到', ok: Boolean(ffprobe), detail: ffprobe || '未找到' })
-  if (ffprobe) {
-    const result = await runCapture(ffprobe, ['-version'])
-    checks.push({ id: 'ffprobe-run', label: 'ffprobe 可执行', ok: result.ok, detail: result.detail })
+  const problems = {}
+  for (const kind of ['asr', 'translate']) {
+    if (!required[kind]) continue
+    const value = config[`${kind}Model`]
+    const name = typeof value === 'string' ? value : ''
+    const selected = artifactByDir(name, kind)
+    if (selected && (selected.platforms.includes('*') || selected.platforms.includes(platformKey(platform)))) {
+      // 配置通常存 dir；旧配置也可能把 id 当作实际目录名。
+      artifacts[kind] = { ...selected, dir: name }
+    } else {
+      const label = kind === 'asr' ? '转写' : '翻译'
+      problems[kind] = `${label}模型应为 ${recommended[kind].dir}（或本平台其它可用的${label}模型），当前 ${name || '未设置'}`
+    }
+  }
+  const deps = pythonDeps({ asr: required.asr && artifacts.asr, translate: required.translate && artifacts.translate })
+  required.runtime = deps.length > 0
+  required.llama = required.translate && artifacts.translate.engine === 'llama'
+  return { artifacts, recommended, config, required, problems, deps: required.runtime ? deps : pythonDeps(recommended) }
+}
+
+export async function verify({ platform = detectPlatform() } = {}) {
+  const engine = recommendEngine(platform)
+  const { artifacts, config, required, problems, deps } = inspectionProfile(platform, engine)
+  const dir = modelsDir()
+  const checks = []
+
+  for (const [id, tool] of Object.entries(mediaTools(platform).paths)) {
+    checks.push({ id, label: `${id} 已找到`, ok: Boolean(tool), detail: tool || '未找到' })
+    if (tool) {
+      const result = await runCapture(tool, ['-version'])
+      checks.push({ id: `${id}-run`, label: `${id} 可执行`, ...result })
+    }
   }
 
   const python = venvPython()
   if (fs.existsSync(python)) {
-    checks.push({ id: 'python', label: 'Python 环境存在', ok: true, detail: python })
-    const result = await runCapture(python, ['-c', 'import sherpa_onnx, numpy; print("sherpa-onnx", getattr(sherpa_onnx, "__version__", "?"))'])
-    checks.push({ id: 'python-sherpa', label: 'sherpa-onnx 可导入', ok: result.ok, detail: result.detail })
-    if (platform.mlxCapable) {
-      const mlx = await runCapture(python, ['-c', 'import mlx_qwen3_asr, mlx_lm; print("mlx ok")'])
-      checks.push({ id: 'python-mlx', label: 'MLX 组件可导入', ok: mlx.ok, detail: mlx.detail })
-    }
-    if (recommendEngine(platform).asr === 'moss-transcribe-diarize') {
-      const moss = await runCapture(python, [
-        '-c',
-        'import torch, transformers, av, librosa; print("torch", torch.__version__, "| transformers", transformers.__version__)',
-      ])
-      checks.push({ id: 'python-moss', label: 'MOSS 依赖可导入（torch / transformers）', ok: moss.ok, detail: moss.detail })
+    checks.push({ id: 'python', label: 'Python 环境存在', ok: true, optional: !required.runtime, detail: python })
+    for (const { id, label, modules, cli } of deps) {
+      const imports = modules.join(', ')
+      const result = cli && !fs.existsSync(venvBin(cli))
+        ? { ok: false, detail: `未找到 ${cli}` }
+        : await runCapture(python, ['-c', `import ${imports}; print("${imports} ok")`])
+      checks.push({ id, label: `${label} 依赖可用`, optional: !required.runtime, ...result })
     }
   } else {
     checks.push({
       id: 'python',
       label: 'Python 环境存在（本地模型才需要）',
       ok: false,
-      optional: cloudAsr && cloudTranslate,
+      optional: !required.runtime,
       detail: '虚拟环境不存在；只用云端 API 的话可以忽略',
     })
   }
 
   if (engine.id !== 'mlx') {
-    const cli = llamaBinary(platform)
-    const server = cli ? path.join(path.dirname(cli), isWindows ? 'llama-server.exe' : 'llama-server') : null
-    checks.push({ id: 'llama', label: 'llama.cpp 已找到', ok: Boolean(server && fs.existsSync(server)), detail: server || '未找到' })
-    if (server && fs.existsSync(server)) {
+    const server = llamaServer(platform)
+    checks.push({ id: 'llama', label: 'llama.cpp 已找到', optional: !required.llama, ok: Boolean(server), detail: server || '未找到' })
+    if (server) {
       const result = await runCapture(server, ['--version'])
-      checks.push({ id: 'llama-run', label: 'llama-server 可执行', ok: result.ok, detail: result.detail })
+      checks.push({ id: 'llama-run', label: 'llama-server 可执行', optional: !required.llama, ...result })
     }
   }
 
   for (const artifact of [artifacts.asr, artifacts.translate, artifacts.diarization]) {
-    const state = modelState(artifact)
-    const cloudCovered = artifact.kind === 'asr' ? cloudAsr : artifact.kind === 'translate' ? cloudTranslate : false
+    const state = modelState(artifact, dir)
+    const optional = !required[artifact.kind]
+    const problem = problems[artifact.kind]
     checks.push({
       id: `model-${artifact.id}`,
       label: `模型就绪：${artifact.label}`,
-      ok: state.ready,
-      optional: cloudCovered,
-      detail: state.ready ? state.dir : `${artifact.note || '未下载'}${cloudCovered ? '（当前走云端 API，不需要）' : ''}`,
+      ok: !problem && state.ready,
+      optional,
+      detail: problem || (state.ready ? state.dir : optional ? '当前模式不需要下载' : artifact.note || '未下载'),
     })
   }
 
-  // 只判「非空」等于没判：Mac 专用模型名、甚至是瞎编的名字都会亮绿，
-  // 用户看到「检查通过」却在转写时报「运行环境未安装」。这里比对本平台应有的模型。
-  const config = getSection('models')
-  const expected = expectedModels(platform, engine)
-  // 允许用户换成同类的其它模型（比如更好的 Hy-MT3），只要它在当前平台跑得起来。
-  const usable = (dir, kind) => {
-    const artifact = artifactByDir(dir, kind)
-    if (!artifact) return false
-    return artifact.platforms.includes('*') || artifact.platforms.includes(platformKey(platform))
-  }
-  const problems = []
-  if (!cloudAsr && !usable(config.asrModel, 'asr')) {
-    problems.push(`转写模型应为 ${expected.asrModel}，当前 ${config.asrModel || '未设置'}`)
-  }
-  if (!cloudTranslate && !usable(config.translateModel, 'translate')) {
-    problems.push(`翻译模型应为 ${expected.translateModel}（或本平台其它可用的翻译模型），当前 ${config.translateModel || '未设置'}`)
-  }
+  const problem = Object.values(problems).join('；')
   checks.push({
     id: 'config',
     label: '模型配置与当前平台匹配',
-    ok: problems.length === 0,
-    optional: cloudAsr && cloudTranslate,
-    detail: problems.length ? problems.join('；') : `${config.asrModel} / ${config.translateModel}`,
+    ok: !problem,
+    optional: !required.asr && !required.translate,
+    detail: problem || `${config.asrModel} / ${config.translateModel}`,
   })
 
   return {
@@ -312,46 +344,57 @@ export async function verify() {
   }
 }
 
-// mode: 'basic' 只装云端转写必需的 ffmpeg；'local' 才装 python 运行时 + 本地模型。
+// 预览和安装用同一份规则。一次任务只解析一次模型目录，不因中途切换工作区而拆散模型。
+function pendingComponents(platform, engine, local) {
+  const tools = mediaTools(platform)
+  if (!local) return { tools, targets: [] }
+  const artifacts = artifactFor(platform, engine)
+  const dir = modelsDir()
+  return {
+    tools, artifacts, dir,
+    runtime: !runtimeReady(platform),
+    llama: engine.id !== 'mlx' && !llamaServer(platform),
+    targets: Object.values(artifacts).filter((artifact) => !modelState(artifact, dir).ready),
+  }
+}
+
+// mode: 'basic' 只装云端转写必需的 ffmpeg / ffprobe；'local' 才装 Python 运行时 + 本地模型。
 // 默认 basic —— 绝大多数用户填个 key 就能用，不该为 2.4 GB 模型等上半小时。
 export function plan({ source = 'auto', mode = 'basic', platform = detectPlatform() } = {}) {
   const engine = recommendEngine(platform)
-  const artifacts = artifactFor(platform, engine)
   const local = mode === 'local'
+  const { tools, runtime, llama, targets } = pendingComponents(platform, engine, local)
   const items = []
-  const ffAsset = !ffmpegPath() ? ffmpegAsset(platform) : null
-  if (ffAsset) {
+  if (tools.missing.length && !tools.manual) {
     items.push({
       id: 'ffmpeg',
-      label: 'ffmpeg / ffprobe',
+      label: tools.brew ? 'ffmpeg / ffprobe（Homebrew）' : FFMPEG_BINARY.label,
       kind: 'tool',
-      bytes: ffAsset.bytes,
-      sources: ['GitHub', 'gh-proxy.com'],
+      bytes: tools.asset?.bytes || 0,
+      sources: tools.brew ? ['Homebrew'] : ['GitHub', 'gh-proxy.com'],
     })
   }
-  if (local && !runtimeReady(platform)) {
+  if (runtime) {
+    const moss = engine.asr === 'moss-transcribe-diarize'
     items.push({
       id: 'runtime',
-      label: 'Python 运行时 + 依赖（uv / PyPI）',
+      label: moss ? `Python 运行时 + 依赖（含 PyTorch${platform.cuda ? ' CUDA 版' : ''}）` : 'Python 运行时 + 依赖（uv / PyPI）',
       kind: 'runtime',
-      bytes: 80_000_000,
+      bytes: moss ? 0 : 80_000_000,
       sources: ['PyPI 官方', '清华镜像'],
-      note: '按 60–100 MB 估算，实际以 pip 下载为准',
+      note: moss ? 'PyTorch 等依赖大小不固定，可能需要数 GB' : '按 60–100 MB 估算，实际以 pip 下载为准',
     })
   }
-  if (local && engine.id !== 'mlx' && !llamaBinary(platform)) {
-    const asset = llamaAsset(platform)
+  if (llama) {
     items.push({
       id: 'llama',
       label: 'llama.cpp 运行时',
       kind: 'engine',
-      bytes: 25_000_000,
+      bytes: 40_000_000,
       sources: ['GitHub', 'gh-proxy.com'],
     })
-    void asset
   }
-  for (const artifact of local ? [artifacts.asr, artifacts.translate, artifacts.diarization] : []) {
-    if (modelState(artifact).ready) continue
+  for (const artifact of targets) {
     items.push({
       id: artifact.id,
       label: artifact.label,
@@ -369,54 +412,58 @@ export function plan({ source = 'auto', mode = 'basic', platform = detectPlatfor
     mode: local ? 'local' : 'basic',
     items,
     totalBytes,
-    note: engine.id === 'mlx' ? 'Apple Silicon 使用 MLX 模型；Windows / Linux 使用 ONNX + GGUF。' : 'Windows / Linux 使用 ONNX ASR + llama.cpp GGUF。',
+    blocked: tools.manual || (llama && !llamaAsset(platform) ? '当前平台没有 llama.cpp 预编译包' : ''),
+    note: local ? engine.note : '只安装 ffmpeg 和 ffprobe，不下载离线模型。',
   }
 }
 
-export function scan() {
-  const platform = detectPlatform()
+export function scan({ platform = detectPlatform() } = {}) {
   const engine = recommendEngine(platform)
-  const artifacts = artifactFor(platform, engine)
+  const { artifacts, recommended, required, problems, deps } = inspectionProfile(platform, engine)
+  const dir = modelsDir()
   const pythonOk = fs.existsSync(venvPython())
-  const runtimeOk = runtimeReady(platform)
-  const llama = engine.id === 'mlx' ? null : llamaBinary(platform)
-  // 云端模式（转写走 DeepSeek、翻译跟随 DSH）下，本地运行时和本地模型都只是可选项：
-  // 不该在「环境与模型」里亮红灯，也不该让人以为非得装 2.4 GB 模型才能用。
-  const cloudAsr = asrProvider() === 'api'
-  const cloudTranslate = String(getSection('translate')?.provider || 'api') !== 'local'
-  const cloudOnly = cloudAsr && cloudTranslate
+  const runtimeOk = runtimeReady(platform, deps)
+  const llama = engine.id === 'mlx' ? null : llamaServer(platform)
   const components = []
   const push = (item) => components.push(item)
 
-  const ffAsset = ffmpegAsset(platform)
+  const tools = mediaTools(platform)
   push({
     id: 'ffmpeg',
     kind: 'tool',
     label: 'ffmpeg / ffprobe',
     required: true,
-    ready: Boolean(ffmpegPath() && ffprobePath()),
-    detail: ffmpegPath() || (ffAsset ? '未找到，将下载静态构建' : isMac && findExecutable('brew') ? '未找到，一键安装将通过 Homebrew 安装' : '未找到；macOS 请先 brew install ffmpeg'),
-    bytes: ffAsset?.bytes || 0,
+    ready: !tools.missing.length,
+    detail: tools.manual || (tools.missing.length
+      ? `缺少 ${tools.missing.join(' / ')}；${tools.brew ? '可通过 Homebrew 安装' : '可下载静态构建'}`
+      : tools.paths.ffmpeg),
+    bytes: tools.asset?.bytes || 0,
   })
   push({
     id: 'runtime',
     kind: 'runtime',
-    label: platform.mlxCapable ? 'Python 运行时（sherpa-onnx + MLX）' : 'Python 运行时（sherpa-onnx）',
-    required: !cloudOnly,
+    label: `Python 运行时（${deps.map((item) => item.label).join(' + ')}）`,
+    required: required.runtime,
     ready: runtimeOk,
-    detail: pythonOk ? venvPython() : cloudOnly ? '未安装；只用云端时可以不管' : '未安装',
+    detail: runtimeOk ? venvPython() : !required.runtime ? '当前模式不需要安装' : pythonOk ? '运行时依赖不完整' : '未安装',
     bytes: 0,
   })
+  const recommendedDownloads = []
   for (const artifact of [artifacts.asr, artifacts.translate, artifacts.diarization]) {
-    const state = modelState(artifact)
-    const covered = artifact.kind === 'asr' ? cloudAsr : artifact.kind === 'translate' ? cloudTranslate : false
+    const state = modelState(artifact, dir)
+    const problem = problems[artifact.kind]
+    const target = recommended[artifact.kind]
+    recommendedDownloads.push({
+      id: target.kind, label: target.label, bytes: target.approxBytes || 0,
+      ready: target.dir === artifact.dir ? state.ready : modelState(target, dir).ready,
+    })
     push({
       id: artifact.kind,
       kind: 'model',
       label: artifact.label,
-      required: artifact.kind !== 'diarization' && !covered,
-      ready: state.ready,
-      detail: state.ready ? state.dir : covered ? '走云端，不需要下载' : artifact.note,
+      required: required[artifact.kind],
+      ready: !problem && state.ready,
+      detail: problem || (state.ready ? state.dir : required[artifact.kind] ? artifact.note : '当前模式不需要下载'),
       bytes: artifact.approxBytes || 0,
       artifactId: artifact.id,
     })
@@ -427,14 +474,14 @@ export function scan() {
       id: 'llama',
       kind: 'engine',
       label: 'llama.cpp 运行时',
-      required: !cloudTranslate,
+      required: required.llama,
       ready: Boolean(llama),
-      detail: llama || (asset ? `${asset.name}（安装时下载）` : cloudTranslate ? '本地翻译才需要' : '该平台暂无可用的预编译包'),
+      detail: llama || (!required.llama ? '当前模式不需要安装' : asset ? `${asset.name}（安装时下载）` : '该平台暂无可用的预编译包'),
       bytes: 0,
     })
   }
   const missing = components.filter((item) => !item.ready && item.required)
-  const downloadBytes = components.filter((item) => item.kind === 'model' && !item.ready).reduce((sum, item) => sum + item.bytes, 0)
+  const downloadBytes = missing.reduce((sum, item) => sum + item.bytes, 0)
   const disk = platform.freeDiskGB
   return {
     platform,
@@ -442,9 +489,7 @@ export function scan() {
     sourceLabels: SOURCE_LABELS,
     components,
     missing: missing.map((item) => item.id),
-    recommendedDownloads: components
-      .filter((item) => item.kind === 'model')
-      .map((item) => ({ id: item.id, label: item.label, bytes: item.bytes, ready: item.ready })),
+    recommendedDownloads,
     downloadBytes,
     diskWarning: disk != null && downloadBytes > 0 && disk * 2 ** 30 < downloadBytes * 1.25 + 1.5 * 2 ** 30,
     setup: readSetup(),
@@ -465,19 +510,16 @@ function updateJob(patch) {
 
 export async function install({ source = 'auto', mode = 'basic' } = {}) {
   if (current?.running) throw new Error('安装已在进行中')
-  current = { running: true, cancelled: false, startedAt: Date.now(), child: null, signal: null }
   const platform = detectPlatform()
   const engine = recommendEngine(platform)
-  const artifacts = artifactFor(platform, engine)
   const local = mode === 'local'
-  const dir = modelsDir() // 检查和下载固定一个目录，不能因新会话切换工作区而拆散模型。
-  const targets = local ? [artifacts.asr, artifacts.translate, artifacts.diarization].filter((artifact) => !modelState(artifact, dir).ready) : []
-  const ffAssetPending = !ffmpegPath() ? ffmpegAsset(platform) : null
+  const { tools, runtime, llama, artifacts, dir, targets } = pendingComponents(platform, engine, local)
   const totalBytes =
-    targets.reduce((sum, artifact) => sum + (artifact.approxBytes || 0), 0) + (ffAssetPending?.bytes || 0)
+    targets.reduce((sum, artifact) => sum + (artifact.approxBytes || 0), 0) + (tools.missing.length ? tools.asset?.bytes || 0 : 0)
   let doneBytes = 0
   const summary = []
-  updateJob({ status: 'running', stage: '检查环境', progress: 0, bytes: 0, expected: totalBytes, summary: [] })
+  current = { running: true, cancelled: false, startedAt: Date.now(), child: null, signal: null }
+  updateJob({ status: 'running', stage: '检查环境', progress: 0, bytes: 0, expected: totalBytes, summary: [], error: null })
   const report = (extra) => {
     const progress = totalBytes ? Math.min(99, Math.round((doneBytes / totalBytes) * 100)) : 0
     updateJob({ status: 'running', ...extra, progress, bytes: doneBytes, expected: totalBytes, summary })
@@ -485,21 +527,14 @@ export async function install({ source = 'auto', mode = 'basic' } = {}) {
 
   try {
     // 0. ffmpeg（Windows / Linux 直接下载静态构建；macOS 优先用系统/Homebrew）
-    if (!ffmpegPath()) {
-      const ffAsset = ffmpegAsset(platform)
-      if (isMac) {
-        const brew = findExecutable('brew')
-        if (!brew) throw new Error('没有找到 ffmpeg，也没有 Homebrew；请安装 Homebrew 或把 ffmpeg/ffprobe 放进 PATH')
+    if (tools.missing.length) {
+      const { asset: ffAsset, brew, manual } = tools
+      if (manual) throw new Error(manual)
+      if (brew) {
         report({ stage: '通过 Homebrew 安装 ffmpeg' })
         await run(brew, ['install', 'ffmpeg'])
-        if (!ffmpegPath()) throw new Error('Homebrew 安装后仍未找到 ffmpeg，请检查 brew 输出')
-        summary.push({ id: 'ffmpeg', label: 'ffmpeg / ffprobe（Homebrew）', bytes: 0 })
-        doneBytes += 0
-        report({ stage: '检查环境' })
-      } else if (!ffAsset) {
-        throw new Error('没有找到 ffmpeg：请安装 ffmpeg 或把它放进 PATH')
       } else {
-        report({ stage: '下载 ffmpeg' })
+        report({ stage: '下载 ffmpeg / ffprobe' })
         await downloadArtifact(
           {
             id: 'ffmpeg',
@@ -514,12 +549,14 @@ export async function install({ source = 'auto', mode = 'basic' } = {}) {
         await fsp.mkdir(target, { recursive: true })
         if (fs.existsSync(archive)) await extractArchive(archive, target)
         doneBytes += ffAsset.bytes
-        summary.push({ id: 'ffmpeg', label: 'ffmpeg / ffprobe', bytes: ffAsset.bytes })
       }
+      const { missing } = mediaTools(platform)
+      if (missing.length) throw new Error(`安装后仍未找到 ${missing.join(' / ')}，请检查安装目录或 PATH`)
+      summary.push({ id: 'ffmpeg', label: brew ? 'ffmpeg / ffprobe（Homebrew）' : FFMPEG_BINARY.label, bytes: ffAsset?.bytes || 0 })
     }
 
     // 1. Python 运行时（只有本地模型才需要；云端转写不碰 python）
-    if (local && !runtimeReady(platform)) {
+    if (runtime) {
       report({ stage: '安装 uv 与 Python 运行时' })
       const uv = await ensureUv(platform, source, () => {})
       const venv = venvDir()
@@ -557,7 +594,7 @@ export async function install({ source = 'auto', mode = 'basic' } = {}) {
     }
 
     // 2. llama.cpp 运行时
-    if (local && engine.id !== 'mlx' && !llamaBinary(platform)) {
+    if (llama) {
       const asset = llamaAsset(platform)
       if (!asset) throw new Error('当前平台没有 llama.cpp 预编译包')
       report({ stage: '下载 llama.cpp 运行时' })

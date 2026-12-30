@@ -293,8 +293,7 @@ test('folder tags CRUD, folder drag order persistence, and state.json reload', a
   } finally {
     server.closeAllConnections?.()
     await new Promise((resolve) => server.close(resolve))
-    // DELETE 返回时扫描可能还没结束。先等本轮扫描更新监听器，再卸载测试宿主；
-    // 否则回调会在清理之后重建监听器，Linux 上测试进程无法退出。
+    // DELETE 触发异步扫描；收回本轮任务后再卸载测试宿主。
     try {
       if (isScanning()) await scanLibrary()
     } finally {

@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import { parseFile } from 'music-metadata'
 import { COVERS_DIR, getState } from './state.js'
 import { audioFingerprint } from './fingerprint.js'
@@ -24,28 +25,45 @@ export function resolveHome() {
   return process.env.PODWAVE_HOME || os.homedir() || ''
 }
 
-// Windows 用户经常直接粘资源管理器地址栏里的 %USERPROFILE%\Music、%HOMEPATH%，
-// 之前只认 ~ 和 ~/，这类路径会原样返回然后扫描失败。顺带支持 ~\ 与 %NAME%。
-export function expandHome(input) {
+export function expandHome(input, { windows = process.platform === 'win32' } = {}) {
+  const paths = windows ? path.win32 : path.posix
   let value = String(input || '').trim()
-  if (!value) return ''
+  if (!value || value.includes('\0')) return ''
+  // URL 只解码一次。盘符和 UNC 都由宿主处理，文件名里的 %NAME% 不是环境变量。
+  if (/^file:/i.test(value)) {
+    if (!/^file:\//i.test(value) || /^file:\/\/[^/]*$/i.test(value)) return ''
+    try {
+      const file = fileURLToPath(value, { windows })
+      return paths.isAbsolute(file) && !file.includes('\0') ? file : ''
+    } catch {
+      return ''
+    }
+  }
+  // 资源管理器「复制文件地址」会附带双引号；在 Unix 上双引号可以是文件名的一部分。
+  if (windows && value.includes('"')) {
+    if (!/^"[^"]+"$/.test(value)) return ''
+    value = value.slice(1, -1)
+    if (!paths.isAbsolute(value)) return ''
+  }
+  // 来自原生选择器、拖放和资源管理器的绝对路径是字面值，不能重写其中的文件名。
+  if (paths.isAbsolute(value)) return paths.resolve(value)
   value = value.replace(/%([^%\\/]+)%/g, (whole, name) => {
     const resolved = process.env[name] || process.env[name.toUpperCase()] || process.env[name.toLowerCase()]
     return resolved || whole
   })
   const home = resolveHome()
   if (value === '~') return home
-  if (value.startsWith('~/') || value.startsWith('~\\')) return path.join(home, value.slice(2))
-  return path.resolve(value)
+  if (value.startsWith('~/') || value.startsWith('~\\')) return paths.join(home, value.slice(2))
+  return paths.resolve(value)
 }
 
 export function episodeId(filePath) {
   return crypto.createHash('sha1').update(filePath).digest('hex').slice(0, 16)
 }
 
-function isInside(parent, child) {
+export function containsPath(parent, child) {
   const rel = path.relative(parent, child)
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
 }
 
 async function walk(dir, depth, files, root, realRoot = root) {
@@ -71,13 +89,17 @@ async function readEpisode(file, root, realRoot = root) {
   const stat = await fsp.stat(file)
   const id = episodeId(file)
   const cacheKey = `${stat.mtimeMs}:${stat.size}`
+  // 同一个文件可能改由父目录或子目录挂载，目录归属不跟文件元数据一起缓存。
+  const folder = path.dirname(file)
+  const rel = path.relative(realRoot || root || '', folder).split(path.sep).join('/')
+  const current = { folder, root, rel, size: stat.size, mtime: stat.mtimeMs }
   const cached = metaCache.get(id)
   if (cached && cached.key === cacheKey) {
-    return { ...cached.data, size: stat.size, mtime: stat.mtimeMs }
+    return { ...cached.data, ...current }
   }
 
   let title = path.basename(file, path.extname(file))
-  let artist = path.basename(path.dirname(file))
+  let artist = path.basename(folder)
   let album = ''
   let duration = null
   let hasCover = false
@@ -129,21 +151,14 @@ async function readEpisode(file, root, realRoot = root) {
     hasCover,
     // 封面文件的修改时间，前端拼在 URL 上，换过封面就不会被浏览器缓存挡住。
     coverAt,
-    folder: path.dirname(file),
-    root,
-    // 相对根文件夹的路径（'' 表示就在根目录里），前端靠它逐层浏览目录树。
-    rel: path.relative(realRoot || root || '', path.dirname(file)).split(path.sep).join('/'),
     file,
     fingerprint,
   }
   metaCache.set(id, { key: cacheKey, data })
-  return { ...data, size: stat.size, mtime: stat.mtimeMs }
+  return { ...data, ...current }
 }
 
-async function doScan() {
-  const folders = getState().folders
-  scanState = { running: true, startedAt: Date.now(), finishedAt: null, error: null }
-
+async function scanFolders(folders) {
   const files = []
   for (const folder of folders) {
     try {
@@ -189,27 +204,34 @@ async function doScan() {
     }
   }
   await Promise.all(Array.from({ length: Math.min(PARSE_CONCURRENCY, unique.length || 1) }, worker))
+  return items.sort((a, b) => b.mtime - a.mtime)
+}
 
-  items.sort((a, b) => b.mtime - a.mtime)
-  episodes = items
-  byId.clear()
-  for (const episode of episodes) byId.set(episode.id, episode)
-
-  scanState = { running: false, startedAt: scanState.startedAt, finishedAt: Date.now(), error: null }
-  return episodes
+async function scanUntilCurrent() {
+  scanState = { running: true, startedAt: Date.now(), finishedAt: null, error: null }
+  try {
+    // 同一轮并发请求共享结果。只在挂载集合改变时补扫，不为调整顺序或重复请求重扫。
+    for (;;) {
+      const folders = new Set(getState().folders)
+      const items = await scanFolders(folders)
+      const latest = new Set(getState().folders)
+      if (latest.size !== folders.size || [...latest].some((root) => !folders.has(root))) continue
+      episodes = items
+      byId.clear()
+      for (const episode of episodes) byId.set(episode.id, episode)
+      return episodes
+    }
+  } catch (error) {
+    scanState.error = error.message
+    throw error
+  } finally {
+    scanState = { ...scanState, running: false, finishedAt: Date.now() }
+    scanPromise = null
+  }
 }
 
 export function scanLibrary() {
-  if (scanPromise) return scanPromise
-  scanPromise = doScan()
-    .catch((error) => {
-      scanState = { running: false, startedAt: scanState.startedAt, finishedAt: Date.now(), error: error.message }
-      throw error
-    })
-    .finally(() => {
-      scanPromise = null
-    })
-  return scanPromise
+  return scanPromise ??= scanUntilCurrent()
 }
 
 export function isScanning() {
@@ -264,22 +286,22 @@ export function setEpisodeCover(id, { hasCover, coverAt = 0 } = {}) {
   return entry
 }
 
-export async function addFolder(rawPath) {
-  const expanded = expandHome(rawPath)
-  if (!expanded) {
+export async function addFolder(rawPath, { expanded = false } = {}) {
+  const target = expanded ? rawPath : expandHome(rawPath)
+  if (!target) {
     const error = new Error('文件夹路径不能为空')
     error.status = 400
     throw error
   }
   let real
   try {
-    const stat = await fsp.stat(expanded)
+    const stat = await fsp.stat(target)
     if (!stat.isDirectory()) {
       const error = new Error('不是一个文件夹')
       error.status = 400
       throw error
     }
-    real = await fsp.realpath(expanded)
+    real = await fsp.realpath(target)
   } catch (err) {
     if (err.status) throw err
     const error = new Error('文件夹不存在或不可读')
@@ -288,8 +310,9 @@ export async function addFolder(rawPath) {
   }
 
   const folders = getState().folders
-  if (folders.includes(real)) return real
-  const duplicate = folders.find((entry) => isInside(entry, real) || isInside(real, entry))
+  const mounted = folders.find(entry => path.relative(entry, real) === '')
+  if (mounted) return mounted
+  const duplicate = folders.find((entry) => containsPath(entry, real) || containsPath(real, entry))
   if (duplicate) {
     const error = new Error(`与已添加的文件夹重叠：${duplicate}`)
     error.status = 409
@@ -301,7 +324,7 @@ export async function addFolder(rawPath) {
 export function forgetEpisodesUnder(folder) {
   const removed = new Set()
   for (const episode of episodes) {
-    if (episode.file === folder || isInside(folder, episode.file)) removed.add(episode.id)
+    if (episode.root === folder || containsPath(folder, episode.file)) removed.add(episode.id)
   }
   return removed
 }
@@ -373,10 +396,10 @@ export async function inspectFolderCandidate(rawPath) {
   }
 
   const folders = getState().folders || []
-  const alreadyAdded = folders.includes(real)
+  const alreadyAdded = folders.some(entry => path.relative(entry, real) === '')
   const overlap = alreadyAdded
     ? null
-    : folders.find((entry) => entry !== real && (isInside(entry, real) || isInside(real, entry)))
+    : folders.find((entry) => entry !== real && (containsPath(entry, real) || containsPath(real, entry)))
   const { count, truncated } = await quickCountAudio(real, { maxDepth: 3, maxCount: 999 })
   return {
     ok: !overlap,
@@ -416,10 +439,10 @@ export async function suggestFolders() {
     }
     if (seen.has(real)) continue
     seen.add(real)
-    const alreadyAdded = folders.includes(real)
+    const alreadyAdded = folders.some(entry => path.relative(entry, real) === '')
     const overlap = alreadyAdded
       ? null
-      : folders.find((entry) => entry !== real && (isInside(entry, real) || isInside(real, entry)))
+      : folders.find((entry) => entry !== real && (containsPath(entry, real) || containsPath(real, entry)))
     const { count, truncated } = await quickCountAudio(real, { maxDepth: 2, maxCount: 300 })
     results.push({
       path: real,

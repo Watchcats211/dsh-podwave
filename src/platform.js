@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
+import { DATA_DIR } from './state.js'
 
 export const isWindows = process.platform === 'win32'
 export const isMac = process.platform === 'darwin'
@@ -64,8 +65,8 @@ const FFMPEG_EXTRA = isMac
     : ['/usr/bin', '/usr/local/bin', '/snap/bin']
 
 function findRuntimeTool(name) {
-  const root = path.join(os.homedir(), '.podwave', 'runtime', 'ffmpeg')
-  const exts = isWindows ? ['.exe'] : ['']
+  const root = path.join(DATA_DIR, 'runtime', 'ffmpeg')
+  const filename = isWindows ? `${name}.exe` : name
   const stack = [root]
   while (stack.length) {
     const dir = stack.pop()
@@ -79,10 +80,7 @@ function findRuntimeTool(name) {
       const full = path.join(dir, entry.name)
       if (entry.isDirectory()) {
         stack.push(full)
-      } else {
-        const base = entry.name.replace(/\.exe$/i, '')
-        if (base === name && exts.some((ext) => entry.name.toLowerCase().endsWith(ext))) return full
-      }
+      } else if ((isWindows ? entry.name.toLowerCase() : entry.name) === filename) return full
     }
   }
   return null
@@ -150,7 +148,7 @@ export function killTree(pid, { signal = 'SIGTERM', timeoutMs = 5000, onForce } 
 export function detectGpu() {
   if (isAppleSilicon()) return 'metal'
   try {
-    execFileSync(isWindows ? 'where' : 'which', ['nvidia-smi'], { stdio: 'ignore' })
+    execFileSync(isWindows ? 'where' : 'which', ['nvidia-smi'], { stdio: 'ignore', windowsHide: true })
     return 'cuda'
   } catch {
     return 'cpu'

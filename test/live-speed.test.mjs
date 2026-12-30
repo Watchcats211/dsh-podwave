@@ -27,6 +27,29 @@ const {
 
 const wav = Buffer.from(encodeWav(new Float32Array(1600).fill(0.2), 16000))
 
+test('stopping one live session cannot remove the next session’s pending audio', async () => {
+  const first = startLiveSession({ displayMode: 'original' })
+  let release
+  first.chain = new Promise(resolve => { release = resolve })
+  const stopping = stopLiveSession(first)
+  const next = startLiveSession({ displayMode: 'original' })
+  try {
+    const result = await queueLiveSegment(next, wav, {
+      recognize: async (file) => {
+        release()
+        await stopping
+        assert.deepEqual(await fs.promises.readFile(file), wav)
+        return { text: '下一场。' }
+      },
+    })
+    assert.equal(result.lines[0].text, '下一场。')
+  } finally {
+    release()
+    await stopping
+    await stopLiveSession(next)
+  }
+})
+
 test('feedLiveSegment fires onOriginal immediately before slow translation finishes', async () => {
   const session = startLiveSession({ target: 'zh' })
   const events = []

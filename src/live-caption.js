@@ -83,11 +83,11 @@ export function startLiveSession({ target = 'zh', displayMode = 'bilingual' } = 
     chain: Promise.resolve(),
   }
   sessions.set(session.id, session)
-  // 上一次如果宿主被强杀，.work 里会留几句 WAV；开新会话时顺手清掉。
+  // 只有没有其他会话（包括正在停止的会话）时，才清掉宿主强退留下的 WAV。
   // 必须同步删：异步 rm 会和紧接着的第一段写入抢同一个目录，
   // 结果是第一段音频刚写进去就被删掉 → ENOENT → 这次实时字幕一句都出不来。
   try {
-    fs.rmSync(WORK_DIR, { recursive: true, force: true })
+    if (sessions.size === 1) fs.rmSync(WORK_DIR, { recursive: true, force: true })
   } catch {
     /* 目录不存在或删不掉都不影响后面 */
   }
@@ -157,9 +157,10 @@ export async function feedLiveSegment(
     throw Object.assign(new Error('这段音频太大'), { status: 413 })
   }
 
-  await fs.promises.mkdir(WORK_DIR, { recursive: true })
+  const dir = path.join(WORK_DIR, session.id)
+  await fs.promises.mkdir(dir, { recursive: true })
   session.index += 1
-  const file = path.join(WORK_DIR, `${session.id}-${String(session.index).padStart(4, '0')}.wav`)
+  const file = path.join(dir, `${String(session.index).padStart(4, '0')}.wav`)
   await fs.promises.writeFile(file, buffer)
   const before = session.lines.length
   try {
@@ -213,7 +214,7 @@ export async function feedLiveSegment(
     }
     return { lines: fresh, count: session.lines.length, text, lastError: session.lastError }
   } finally {
-    fs.promises.rm(file, { force: true }).catch(() => {})
+    await fs.promises.rm(file, { force: true }).catch(() => {})
   }
 }
 
@@ -357,8 +358,12 @@ export async function stopLiveSession(session, { save = false } = {}) {
   sessions.delete(session.id)
   const transcript = buildTranscript(session)
   let files = null
-  if (save && transcript.lines.length) files = await writeLiveFiles(transcript)
-  await fs.promises.rm(WORK_DIR, { recursive: true, force: true }).catch(() => {})
+  try {
+    if (save && transcript.lines.length) files = await writeLiveFiles(transcript)
+  } finally {
+    // 等待识别期间另一个窗口可能已开始下一场，不能再删除公共工作目录。
+    await fs.promises.rm(path.join(WORK_DIR, session.id), { recursive: true, force: true }).catch(() => {})
+  }
   return {
     id: session.id,
     count: transcript.lines.length,

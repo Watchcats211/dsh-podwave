@@ -11,6 +11,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { venvPython } from './platform.js'
+import { pythonEnv } from './python-env.js'
 import { diarizationPaths } from './diarize.js'
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'speaker_server.py')
@@ -58,15 +59,18 @@ class SpeakerServer {
   static async start(info) {
     const child = spawn(info.python, [SCRIPT, '--model', info.embModel], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, PYTHONUNBUFFERED: '1' },
+      windowsHide: true,
+      env: pythonEnv({ PYTHONUNBUFFERED: '1' }),
     })
     const server = new SpeakerServer(child)
     const ready = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('声纹服务启动超时')), READY_TIMEOUT_MS)
-      const onExit = () => { clearTimeout(timer); reject(new Error('声纹服务没能启动')) }
-      child.once('exit', onExit)
-      server.readyResolve = (value) => { clearTimeout(timer); child.off('exit', onExit); resolve(value) }
-      server.readyReject = (error) => { clearTimeout(timer); child.off('exit', onExit); reject(error) }
+      const timer = setTimeout(() => server.close(new Error('声纹服务启动超时')), READY_TIMEOUT_MS)
+      server.finishReady = (error) => {
+        clearTimeout(timer)
+        server.finishReady = null
+        if (error) reject(error)
+        else resolve()
+      }
     })
     server.wire()
     await ready
@@ -74,8 +78,14 @@ class SpeakerServer {
   }
 
   wire() {
-    this.child.stdout.on('data', (chunk) => {
-      this.buffer += chunk.toString()
+    // 启动受阻时可能只有 error、没有 exit；断管错误则在流上单独触发。
+    const child = this.child
+    for (const source of [child, child.stdin, child.stdout, child.stderr]) {
+      source?.on('error', (error) => this.close(error))
+    }
+    child.once('exit', () => this.finish())
+    child.stdout?.setEncoding('utf8').on('data', (chunk) => {
+      this.buffer += chunk
       let index = this.buffer.indexOf('\n')
       while (index >= 0) {
         const line = this.buffer.slice(0, index).trim()
@@ -84,13 +94,7 @@ class SpeakerServer {
         index = this.buffer.indexOf('\n')
       }
     })
-    this.child.stderr.on('data', () => { /* 服务端日志忽略，出错会从 stdout 回来 */ })
-    this.child.on('exit', () => {
-      this.closed = true
-      for (const [, entry] of this.pending) entry.reject(new Error('声纹服务已退出'))
-      this.pending.clear()
-      if (this.readyReject) this.readyReject(new Error('声纹服务已退出'))
-    })
+    child.stderr?.on('data', () => { /* 服务端日志忽略，出错会从 stdout 回来 */ })
   }
 
   handle(line) {
@@ -101,11 +105,11 @@ class SpeakerServer {
       return
     }
     if (payload.ready) {
-      this.readyResolve?.(true)
+      this.finishReady?.()
       return
     }
     if (payload.error && payload.id === undefined) {
-      this.readyReject?.(new Error(payload.error))
+      this.close(new Error(payload.error))
       return
     }
     const entry = this.pending.get(payload.id)
@@ -125,13 +129,30 @@ class SpeakerServer {
         reject(new Error('声纹计算超时'))
       }, REQUEST_TIMEOUT_MS)
       this.pending.set(id, { resolve, reject, timer })
-      this.child.stdin.write(`${JSON.stringify({ id, audio, start, end })}\n`)
+      try {
+        this.child.stdin.write(`${JSON.stringify({ id, audio, start, end })}\n`, (error) => {
+          if (error) this.close(error)
+        })
+      } catch (error) {
+        this.close(error)
+      }
     })
   }
 
-  close() {
+  finish(error = new Error('声纹服务已退出')) {
     this.closed = true
-    try { this.child.stdin.end() } catch { /* 已经关了 */ }
+    this.finishReady?.(error)
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer)
+      entry.reject(error)
+    }
+    this.pending.clear()
+  }
+
+  close(error) {
+    if (this.closed) return
+    this.finish(error)
+    try { this.child.stdin?.end() } catch { /* 已经关了 */ }
     try { this.child.kill() } catch { /* 已经退了 */ }
   }
 }

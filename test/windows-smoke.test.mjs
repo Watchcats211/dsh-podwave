@@ -2,8 +2,22 @@
 // 其他平台会跳过；它的价值是把「只在 Windows 会走到的路径」也纳入持续验证。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 const onWindows = process.platform === 'win32'
+if (onWindows) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'podwave-win-smoke-'))
+  test.after(() => {
+    assert.equal(path.dirname(home), os.tmpdir())
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 })
+  })
+  Object.assign(process.env, {
+    HOME: home, USERPROFILE: home, PODWAVE_DATA_DIR: path.join(home, '播客 数据'),
+    PODWAVE_MODELS_NO_PROJECT: '1', PODWAVE_RUNTIME_VENV: path.join(home, '.venv'),
+  })
+}
 
 test('windows: platform detection and engine recommendation', { skip: !onWindows }, async () => {
   const { detectPlatform, recommendEngine, venvPython } = await import('../src/platform.js')
@@ -11,9 +25,9 @@ test('windows: platform detection and engine recommendation', { skip: !onWindows
   assert.equal(platform.os, 'win32')
   assert.equal(platform.isWindows, true)
   const engine = recommendEngine(platform)
-  assert.equal(engine.id, 'onnx-llama')
-  assert.equal(engine.asr, 'sensevoice-int8')
-  assert.ok(['hy-mt2-1.8b-2bit', 'hy-mt2-1.8b-q4km'].includes(engine.translate))
+  assert.equal(engine.id, platform.cuda ? 'moss-llama' : 'onnx-llama')
+  assert.equal(engine.asr, platform.cuda ? 'moss-transcribe-diarize' : 'sensevoice-int8')
+  assert.equal(engine.translate, platform.cuda || platform.memoryGB >= 24 ? 'hy-mt3-1.8b-q4km' : 'hy-mt2-1.8b-2bit')
   assert.match(venvPython(), /Scripts[\\/]python\.exe$/i)
 })
 
@@ -27,11 +41,14 @@ test('windows: scan and plan never suggest 1.25bit and stay portable', { skip: !
     assert.equal(typeof component.ready, 'boolean', `${component.id} 的 ready 必须是布尔`)
   }
 
-  const planned = plan({ source: 'auto' })
+  const basic = plan({ source: 'auto', mode: 'basic' })
+  assert.ok(basic.items.every(item => item.id === 'ffmpeg'), '基础安装不应下载离线模型')
+  const planned = plan({ source: 'auto', mode: 'local' })
   assert.ok(Array.isArray(planned.items) && planned.items.length > 0, '全新 runner 应该有需要安装的项目')
   assert.ok(planned.totalBytes > 0, '预计下载总量应大于 0')
   for (const item of planned.items) {
-    assert.ok(item.bytes > 0, `${item.id} 应有预计体积`)
+    if (item.id === 'runtime' && scanned.platform.cuda) assert.match(item.note, /PyTorch/)
+    else assert.ok(item.bytes > 0, `${item.id} 应有预计体积`)
     assert.ok(!String(item.label).includes('1.25bit'), '不应推荐主线 llama.cpp 不支持的 1.25bit')
   }
   assert.ok(!planned.items.some((item) => item.id === 'hy-mt2-1.8b-1.25bit'))

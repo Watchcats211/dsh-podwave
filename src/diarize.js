@@ -4,6 +4,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { ffmpegPath, venvPython } from './platform.js'
+import { pythonEnv } from './python-env.js'
 import { modelsDir } from './models.js'
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'diarize.py')
@@ -42,12 +43,13 @@ export function runDiarization(audioPath, { threshold = 0.6, numSpeakers = -1 } 
     if (Number(numSpeakers) > 0) args.push('--num-speakers', String(numSpeakers))
     const child = spawn(PYTHON, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, PYTHONUNBUFFERED: '1', PODWAVE_FFMPEG: process.env.PODWAVE_FFMPEG || ffmpegPath() || 'ffmpeg' },
+      windowsHide: true,
+      env: pythonEnv({ PYTHONUNBUFFERED: '1', PODWAVE_FFMPEG: ffmpegPath() || 'ffmpeg' }),
     })
     let stdout = ''
     let stderr = ''
-    child.stdout.on('data', (chunk) => { stdout += chunk })
-    child.stderr.on('data', (chunk) => { stderr += chunk })
+    child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk })
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk })
     child.on('error', reject)
     child.on('close', (code) => {
       if (code !== 0) {
