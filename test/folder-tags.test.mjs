@@ -25,6 +25,7 @@ const {
 } = await import('../client/src/lib/folderLayout.js')
 const stateMod = await import('../src/state.js')
 const hostMod = await import('../src/host.js')
+const { isScanning, scanLibrary } = await import('../src/library.js')
 
 test('groupFoldersByTag groups folders by tag order and puts orphan/untagged folders into ungrouped', () => {
   const tags = [
@@ -292,14 +293,20 @@ test('folder tags CRUD, folder drag order persistence, and state.json reload', a
   } finally {
     server.closeAllConnections?.()
     await new Promise((resolve) => server.close(resolve))
-    hostMod.closeWatchers?.()
-    for (const dispose of effects) {
-      try {
-        dispose()
-      } catch {
-        /* ignore */
+    // DELETE 返回时扫描可能还没结束。先等本轮扫描更新监听器，再卸载测试宿主；
+    // 否则回调会在清理之后重建监听器，Linux 上测试进程无法退出。
+    try {
+      if (isScanning()) await scanLibrary()
+    } finally {
+      for (const dispose of effects) {
+        try {
+          dispose()
+        } catch {
+          /* ignore */
+        }
       }
     }
+    assert.deepEqual(hostMod.watcherStatus(), { watchers: 0, polling: false, rescanPending: false })
   }
 })
 
